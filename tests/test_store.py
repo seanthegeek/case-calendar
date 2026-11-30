@@ -268,6 +268,41 @@ class TestEntries:
     def test_get_entry_numbers_empty_input(self, store: Store):
         assert store.get_entry_numbers([]) == {}
 
+    def test_get_entry_filing_order(self, store: Store):
+        store.upsert_docket_meta(
+            1, {"court_id": "mad", "docket_number": "1:25-cr-00001"}
+        )
+        store.mark_entry(
+            1,
+            100,
+            "2026-01-05T00:00:00Z",
+            "fp",
+            date_filed="2026-01-02",
+            entry_number=7,
+        )
+        # Docket 2 has no cached details; an unnumbered minute entry.
+        store.mark_entry(2, 200, "2026-01-05T00:00:00Z", "fp", date_filed="2026-01-03")
+        got = store.get_entry_filing_order([100, 200, 999])
+        assert got == {
+            100: {
+                "docket_id": 1,
+                "entry_number": 7,
+                "date_filed": "2026-01-02",
+                "docket_number": "1:25-cr-00001",
+                "court_id": "mad",
+            },
+            200: {
+                "docket_id": 2,
+                "entry_number": None,
+                "date_filed": "2026-01-03",
+                "docket_number": None,
+                "court_id": None,
+            },
+        }
+
+    def test_get_entry_filing_order_empty_input(self, store: Store):
+        assert store.get_entry_filing_order([]) == {}
+
     def test_get_entries_by_ids_returns_full_rows(self, store: Store):
         # Same column shape as get_recent_relevant_entries /
         # get_relevant_entries_in_date_range so the verify-pass merge can

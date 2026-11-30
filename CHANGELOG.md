@@ -17,18 +17,38 @@ adheres to [Semantic Versioning][semver].
   changed because a PDF became available, or a clerk edited it), the same
   deadline was re-added and the row went from "met" to "pending"; the
   automatic past-due sweep then marked it "passed". A later order that
-  restates the same due day did the same. A re-added deadline now keeps its
-  status when the court-local due day is unchanged: "met" stays met (a new
-  time on the same day is saved and the row stays met), "passed" stays
-  passed when the due time is exactly the same, and "cancelled" stays
-  cancelled when the same entry is re-read. A move to a different day, or a
-  new entry re-setting a cancelled deadline, returns the row to "pending".
+  restates the same due day did the same. Two rules now apply:
+
+  - **A re-read entry that a later entry has superseded changes nothing
+    about the date or status.** When the entry being read again is already
+    one of the deadline's source entries and another of its source entries
+    was filed later, its add, reschedule, cancel, and mark-filed actions
+    leave the due date and status alone, so an older order can no longer
+    move an extended deadline back, re-cancel a deadline a later order
+    reset, or mark a newer obligation met. "Filed later" means a later
+    filing date, or on the same day a higher entry number on the same PACER
+    docket; entries that cannot be ordered that way (same day on different
+    dockets, or missing data) do not supersede each other. If the re-read
+    states the deadline's current day, its title, notes, significance, and
+    type are refreshed; if it states another day, nothing is written,
+    because its notes would describe the replaced date.
+  - **Otherwise a re-added deadline keeps its status when nothing about the
+    due date changed.** "Met" stays met when the court-local due day is
+    unchanged (a new time on that day is saved); "passed" stays passed only
+    when the due time is exactly the same; "cancelled" stays cancelled only
+    when the entry that is re-read did not itself cancel the deadline
+    earlier in the same read and the day is unchanged. A move to another
+    day, a new entry re-setting a cancelled deadline, or one entry that
+    cancels and re-sets the deadline in the same read returns the row to
+    "pending".
+
   Hearings have the same behaviour and are left for a follow-up.
 
-- **Two reconcile tests no longer depend on today's date.** The
+- **Reconcile tests no longer depend on today's date.** Two
   `TestReconcilePendingDocuments` tests compared a "last checked" time
   stamped from the real clock with a fixed 2027-01-01 run, so they started
-  failing in mid-November 2026. They now pin the store's clock.
+  failing in mid-November 2026. The class now pins the store's clock, and
+  three of its tests pin their run time.
 
 - **A one-word link after "and" now takes the words that follow it.** The
   link-widening backstop never pulls a conjunction into a link, so a

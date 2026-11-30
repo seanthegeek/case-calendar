@@ -1,11 +1,14 @@
 """Pure-function unit tests for sync.py."""
 
-from case_calendar.store import compact_recap_documents
+import pytest
+
+from case_calendar.store import EntryFilingOrder, compact_recap_documents
 from case_calendar.sync import (
     _append_audit_line,
     _deadline_local_to_utc,
     _default_duration,
     _extract_docket_refs,
+    _filed_later,
     _is_fetchable,
     _local_to_utc,
     _mark_held_date_matches,
@@ -801,3 +804,66 @@ class TestAppendAuditLine:
     def test_existing_audit_trailing_newlines_are_trimmed_before_append(self):
         out = _append_audit_line("[earlier] prior\n\n", "dedupe", "merged")
         assert out == "[earlier] prior\n\n[dedupe] merged"
+
+
+# --- _filed_later ---
+
+
+def _order(
+    date_filed: str | None = "2026-01-02",
+    entry_number: int | None = 5,
+    docket_id: int = 1,
+    docket_number: str | None = "1:25-cr-00001",
+    court_id: str | None = "mad",
+) -> EntryFilingOrder:
+    return EntryFilingOrder(
+        docket_id=docket_id,
+        entry_number=entry_number,
+        date_filed=date_filed,
+        docket_number=docket_number,
+        court_id=court_id,
+    )
+
+
+class TestFiledLater:
+    @pytest.mark.parametrize(
+        ("a", "b", "expected"),
+        [
+            # A later filing date decides, whatever the entry numbers say
+            # (and across dockets and courts).
+            (_order("2026-01-03", 1), _order("2026-01-02", 9), True),
+            (_order("2026-01-02", 9), _order("2026-01-03", 1), False),
+            (
+                _order("2026-01-03", docket_id=2, court_id="nysd"),
+                _order("2026-01-02"),
+                True,
+            ),
+            # Same day, same docket id: the entry number decides.
+            (_order(entry_number=6), _order(entry_number=5), True),
+            (_order(entry_number=5), _order(entry_number=5), False),
+            (_order(entry_number=5), _order(entry_number=6), False),
+            # Same day, another CourtListener docket id for the same PACER
+            # docket (same number and court): numbers are comparable.
+            (_order(entry_number=6, docket_id=2), _order(entry_number=5), True),
+            # Same day, a different PACER docket: not comparable.
+            (
+                _order(entry_number=6, docket_id=2, docket_number="1:25-cr-00002"),
+                _order(entry_number=5),
+                False,
+            ),
+            # Same day, docket details never cached on either side: the
+            # matching (None, None) pair is not proof of one PACER docket.
+            (
+                _order(entry_number=6, docket_id=2, docket_number=None, court_id=None),
+                _order(entry_number=5, docket_number=None, court_id=None),
+                False,
+            ),
+            # Missing data is never "later".
+            (_order(date_filed=None), _order("2020-01-01"), False),
+            (_order("2030-01-01"), _order(date_filed=None), False),
+            (_order(entry_number=None), _order(entry_number=5), False),
+            (_order(entry_number=6), _order(entry_number=None), False),
+        ],
+    )
+    def test_filed_later(self, a, b, expected):
+        assert _filed_later(a, b) is expected

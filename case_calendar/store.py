@@ -31,10 +31,27 @@ import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Optional
+from typing import Any, Iterable, Iterator, Optional, TypedDict
 from zoneinfo import ZoneInfo
 
 log = logging.getLogger(__name__)
+
+
+class EntryFilingOrder(TypedDict):
+    """Where one docket entry sits in the court's filing order.
+
+    ``date_filed`` is the court's filing date (``YYYY-MM-DD``) and
+    ``entry_number`` the PACER docket position ("[65]"), which is only
+    comparable between entries of the same PACER docket — the same
+    ``docket_id``, or the same ``docket_number`` and ``court_id`` when
+    CourtListener split one PACER docket across several docket ids.
+    """
+
+    docket_id: int
+    entry_number: Optional[int]
+    date_filed: Optional[str]
+    docket_number: Optional[str]
+    court_id: Optional[str]
 
 
 def compact_recap_documents(entry: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1036,6 +1053,40 @@ class Store:
             ids,
         ).fetchall()
         return {r["entry_id"]: r["entry_number"] for r in rows}
+
+    def get_entry_filing_order(
+        self, entry_ids: Iterable[int]
+    ) -> dict[int, EntryFilingOrder]:
+        """Return ``entry_id -> EntryFilingOrder`` for known entries: what
+        is needed to tell which of two entries the court filed later.
+
+        The docket's number and court come from the ``dockets`` row (NULL
+        when that docket's details were never cached), so a caller can tell
+        whether two entries on different CourtListener docket ids are the
+        same PACER docket and so share one entry numbering. Unknown ids are
+        omitted.
+        """
+        ids = [int(i) for i in entry_ids]
+        if not ids:
+            return {}
+        placeholders = ",".join("?" * len(ids))
+        rows = self.conn.execute(
+            f"SELECT e.entry_id, e.docket_id, e.entry_number, e.date_filed, "
+            f"d.docket_number, d.court_id "
+            f"FROM entries e LEFT JOIN dockets d ON d.docket_id = e.docket_id "
+            f"WHERE e.entry_id IN ({placeholders})",
+            ids,
+        ).fetchall()
+        return {
+            r["entry_id"]: EntryFilingOrder(
+                docket_id=r["docket_id"],
+                entry_number=r["entry_number"],
+                date_filed=r["date_filed"],
+                docket_number=r["docket_number"],
+                court_id=r["court_id"],
+            )
+            for r in rows
+        }
 
     def get_entry_documents(
         self, entry_ids: Iterable[int]

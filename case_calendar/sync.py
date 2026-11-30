@@ -27,7 +27,7 @@ from . import llm, pdf, summary as summary_mod, url_validator
 from .courtlistener import CourtListener
 from .courts import tz_for
 from .extractor import is_extractable
-from .store import Store, compact_recap_documents
+from .store import EntryFilingOrder, Store, compact_recap_documents
 
 log = logging.getLogger(__name__)
 
@@ -603,30 +603,53 @@ def _deadline_local_to_utc(
     return _local_to_utc(date_str, time_str or DEADLINE_DEFAULT_LOCAL_TIME, tz)
 
 
-def _local_day(due_at_utc: Optional[str], tz: str) -> Optional[str]:
+def _local_day(due_at_utc: str, tz: str) -> str:
     """The court-local calendar day (``YYYY-MM-DD``) of a stored UTC due
-    timestamp, or None for a date-less (conditional) deadline."""
-    if not due_at_utc:
-        return None
+    timestamp."""
     return (
         datetime.fromisoformat(due_at_utc).astimezone(ZoneInfo(tz)).date().isoformat()
     )
 
 
+def _same_due_day(old_due: Optional[str], new_due: Optional[str], tz: str) -> bool:
+    """True when two stored due timestamps fall on the same court-local day
+    in ``tz``, or are both absent (a conditional deadline with no date).
+
+    Identical values are equal without a timezone lookup, so a re-add that
+    leaves the date alone (a RESCHEDULE with no ``local_date``) never parses
+    the row's stored timezone.
+    """
+    if old_due == new_due:
+        return True
+    if not old_due or not new_due:
+        return False
+    return _local_day(old_due, tz) == _local_day(new_due, tz)
+
+
 def _status_after_readd(
     existing: dict[str, Any],
     new_due_at_utc: Optional[str],
-    entry_id: Any,
+    tz: str,
+    *,
+    keep_cancelled: bool,
 ) -> str:
     """Status a deadline row takes when an ADD / RESCHEDULE action lands on
     an existing row.
 
-    An action that restates the same due day must not undo what the docket
-    already settled: a met row stays met, a passed row stays passed, and a
-    cancelled row stays cancelled when the same entry is re-read. A genuine
-    move to another day (or a new entry reviving a cancelled row) goes back
-    to ``pending``. Days are compared in the row's stored timezone, the
-    same one the new date is converted with.
+    - ``met`` stays met when the court-local due day is unchanged (or the
+      row and the action both have no date); a new time on that day is
+      saved and the row stays met.
+    - ``passed`` stays passed only when the due timestamp is exactly
+      unchanged; any other change, even a new time on the same day, goes
+      back to ``pending``.
+    - ``cancelled`` stays cancelled only when ``keep_cancelled`` (the entry
+      is being re-read and did not itself cancel the row earlier in this
+      same read) and the day is unchanged; otherwise the action revives it
+      to ``pending``.
+    - Anything else becomes ``pending``.
+
+    ``tz`` must be the timezone the new date was converted with, so both
+    days are read in the same zone.
     """
     status = existing.get("status") or "pending"
     old_due = existing.get("due_at_utc")
@@ -634,13 +657,54 @@ def _status_after_readd(
         return "passed" if new_due_at_utc == old_due else "pending"
     if status not in ("met", "cancelled"):
         return "pending"
-    tz = existing.get("timezone") or "UTC"
-    same_day = _local_day(old_due, tz) == _local_day(new_due_at_utc, tz)
-    if not same_day:
+    if not _same_due_day(old_due, new_due_at_utc, tz):
         return "pending"
-    if status == "cancelled" and entry_id not in existing.get("source_entry_ids", []):
+    if status == "cancelled" and not keep_cancelled:
         return "pending"
     return status
+
+
+def _filed_later(a: EntryFilingOrder, b: EntryFilingOrder) -> bool:
+    """True when the court certainly filed entry ``a`` after entry ``b``.
+
+    A later ``date_filed`` decides. On the same day the PACER entry number
+    decides, but only between entries of the same PACER docket (the same
+    CourtListener docket id, or the same docket number and court when
+    CourtListener split one PACER docket across several ids), because each
+    PACER docket numbers its own entries. Anything else — a missing date, a same-day pair on
+    different dockets, a missing entry number — is not known to be later.
+    """
+    if not a["date_filed"] or not b["date_filed"]:
+        return False
+    if a["date_filed"] != b["date_filed"]:
+        return a["date_filed"] > b["date_filed"]
+    if a["entry_number"] is None or b["entry_number"] is None:
+        return False
+    same_docket = a["docket_id"] == b["docket_id"] or (
+        bool(a["docket_number"] and a["court_id"])
+        and (a["docket_number"], a["court_id"]) == (b["docket_number"], b["court_id"])
+    )
+    return same_docket and a["entry_number"] > b["entry_number"]
+
+
+@dataclass
+class _DeadlinePass:
+    """What one entry's deadline actions have decided so far within a
+    single ``process_entry`` call, keyed by ``deadline_key``.
+
+    The first action on a key records whether the entry was ALREADY one of
+    the row's source entries (a re-read) and, if so, which later source
+    entry supersedes it. Later actions on the same key reuse that answer,
+    so the entry's own first action — which adds it to the row's sources —
+    cannot turn its second action into a "re-read".
+    """
+
+    reread: dict[str, bool] = field(default_factory=dict)
+    superseded_by: dict[str, Optional[int]] = field(default_factory=dict)
+    # Keys this entry cancelled earlier in this same call: an ADD /
+    # RESCHEDULE that follows ("vacated and reset for the same day") revives
+    # the row rather than leaving it cancelled.
+    cancelled: set[str] = field(default_factory=set)
 
 
 def _append_audit_line(
@@ -3521,12 +3585,15 @@ class CaseSyncer:
             canonical_docket_id=canonical_docket_id,
         )
 
+        deadline_pass = _DeadlinePass()
         for action in actions:
             action = _normalize_action_category(action)
             atype = (action.get("type") or "").upper()
             stats["actions"] += 1
             if atype.endswith("_DEADLINE") or atype == "MARK_FILED":
-                self._apply_deadline_action(case, docket_id, tz, entry, action)
+                self._apply_deadline_action(
+                    case, docket_id, tz, entry, action, deadline_pass
+                )
             else:
                 _validate_action_dial_in(action)
                 self._apply_action(case, docket_id, tz, entry, action)
@@ -3859,6 +3926,86 @@ class CaseSyncer:
 
     # --- deadlines ---
 
+    def _superseded_by(
+        self,
+        deadline_pass: _DeadlinePass,
+        key: str,
+        existing: Optional[dict[str, Any]],
+        docket_id: int,
+        entry: dict[str, Any],
+    ) -> Optional[int]:
+        """The id of a source entry that supersedes this re-read of
+        ``entry`` on deadline ``key``, or None when the action may apply.
+
+        A re-read is an entry already in the row's ``source_entry_ids``
+        (its text changed, so it is processed again). It is superseded when
+        another source entry of the row was filed later (``_filed_later``:
+        by ``date_filed``, then entry number on the same PACER docket); the
+        latest such entry is returned. The order of ``source_entry_ids`` is
+        not used: it is the order entries were first processed, which a
+        backfill (entries arrive by last-modified time), a multi-docket
+        case (one docket at a time), or a duplicate-row merge does not keep
+        in filing order. A new entry is never superseded, and neither is a
+        re-read when no other source entry is known to be later.
+
+        Decided once per key per ``process_entry`` call, on the first
+        action, and remembered in ``deadline_pass``.
+        """
+        if key in deadline_pass.superseded_by:
+            return deadline_pass.superseded_by[key]
+        eid = entry["id"]
+        sources = list(existing.get("source_entry_ids") or []) if existing else []
+        reread = eid in sources
+        deadline_pass.reread[key] = reread
+        latest: Optional[int] = None
+        if reread:
+            meta = self.store.get_docket_meta(docket_id) or {}
+            current = EntryFilingOrder(
+                docket_id=docket_id,
+                entry_number=entry.get("entry_number"),
+                date_filed=entry.get("date_filed"),
+                docket_number=meta.get("docket_number"),
+                court_id=meta.get("court_id"),
+            )
+            others = [
+                s
+                for s in sources
+                if s != eid and isinstance(s, int) and not isinstance(s, bool)
+            ]
+            later = [
+                (order, sid)
+                for sid, order in self.store.get_entry_filing_order(others).items()
+                if _filed_later(order, current)
+            ]
+            if later:
+                latest = max(
+                    later,
+                    key=lambda p: (p[0]["date_filed"] or "", p[0]["entry_number"] or 0),
+                )[1]
+        deadline_pass.superseded_by[key] = latest
+        return latest
+
+    @staticmethod
+    def _log_held_reread(
+        case: CaseConfig,
+        key: str,
+        entry_id: Any,
+        latest: int,
+        atype: str,
+        outcome: str,
+    ) -> None:
+        """The one INFO line a superseded re-read logs."""
+        log.info(
+            "holding back superseded re-read: case=%s key=%r entry=%s type=%s "
+            "latest_source_entry=%s — %s",
+            case.case_id,
+            key,
+            entry_id,
+            atype,
+            latest,
+            outcome,
+        )
+
     def _apply_deadline_action(
         self,
         case: CaseConfig,
@@ -3866,6 +4013,7 @@ class CaseSyncer:
         tz: str,
         entry: dict[str, Any],
         action: dict[str, Any],
+        deadline_pass: _DeadlinePass,
     ) -> None:
         atype = (action.get("type") or "").upper()
         key = action.get("deadline_key")
@@ -3945,7 +4093,20 @@ class CaseSyncer:
         sticky_docket_id = existing.get("docket_id") if existing else docket_id
         sticky_tz = existing.get("timezone") if existing else tz
 
+        # Superseded re-read: this entry was already a source of the row, and
+        # another source entry was filed after it, so the later entry's date
+        # and status stand. CANCEL / MARK_FILED are dropped here; ADD /
+        # RESCHEDULE go on, keep the date and status, and may refresh the
+        # descriptive fields further down.
+        superseded_by = self._superseded_by(
+            deadline_pass, key, existing, docket_id, entry
+        )
+        if superseded_by is not None and atype in ("CANCEL_DEADLINE", "MARK_FILED"):
+            self._log_held_reread(case, key, eid, superseded_by, atype, "no change")
+            return
+
         if atype == "CANCEL_DEADLINE":
+            deadline_pass.cancelled.add(key)
             if existing:
                 merged = dict(existing)
                 merged.update(
@@ -4006,11 +4167,11 @@ class CaseSyncer:
             return
 
         # ADD_DEADLINE / RESCHEDULE_DEADLINE
+        # Convert via the existing row's tz (sticky) so a sibling-docket
+        # extension doesn't shift the deadline's wall-clock by tz.
+        convert_tz = (existing.get("timezone") if existing else None) or tz
         due_at_utc = existing.get("due_at_utc") if existing else None
         if action.get("local_date"):
-            # Convert via the existing row's tz (sticky) so a sibling-docket
-            # extension doesn't shift the deadline's wall-clock by tz.
-            convert_tz = (existing.get("timezone") if existing else None) or tz
             due_at_utc = _deadline_local_to_utc(
                 action["local_date"], action.get("local_time"), convert_tz
             )
@@ -4022,11 +4183,42 @@ class CaseSyncer:
         significance = action.get("significance") or (
             existing.get("significance") if existing else None
         )
-        # A re-read of the entry that created a row, or a restating order
-        # from a new entry, must not flip a settled row back to pending.
+        if existing is not None and superseded_by is not None:
+            # A superseded re-read never moves the date or the status. When
+            # it states the row's current day its text cannot contradict the
+            # row, so it may refresh the descriptive fields (a PDF that has
+            # since become available is the usual reason for the re-read);
+            # on any other day its notes would describe a date the later
+            # entry replaced, so nothing is written.
+            if _same_due_day(existing.get("due_at_utc"), due_at_utc, convert_tz):
+                refreshed = dict(existing)
+                refreshed.update(
+                    title=action.get("title") or existing.get("title"),
+                    notes=action.get("notes") or existing.get("notes"),
+                    significance=significance,
+                    deadline_type=action.get("deadline_type")
+                    or existing.get("deadline_type"),
+                )
+                self.store.upsert_deadline(refreshed)
+                outcome = "descriptive fields refreshed, date and status kept"
+            else:
+                outcome = "no change (it states a different day)"
+            self._log_held_reread(case, key, eid, superseded_by, atype, outcome)
+            return
+        # The status the row takes (see _status_after_readd): restating the
+        # same day keeps met and (at the exact same time) passed. Cancelled
+        # is kept only on a re-read of an entry that did not itself cancel
+        # the row earlier in this read; a new entry re-setting the deadline,
+        # or one that cancels and re-sets it, revives it.
         status = "pending"
         if existing is not None:
-            status = _status_after_readd(existing, due_at_utc, eid)
+            status = _status_after_readd(
+                existing,
+                due_at_utc,
+                convert_tz,
+                keep_cancelled=deadline_pass.reread[key]
+                and key not in deadline_pass.cancelled,
+            )
             if status != "pending":
                 log.info(
                     "keeping deadline status %r on re-add: case=%s key=%r entry=%s",
