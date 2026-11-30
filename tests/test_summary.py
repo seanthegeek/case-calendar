@@ -7295,7 +7295,11 @@ class TestDeadlineFilings:
         assert "filed their response on November 18, 2026" in persisted["summary"]
         assert "recap/judgment.pdf" in persisted["summary"]
         assert 486117661 not in persisted["source_entry_ids"]
-        assert any("retrying once without them" in r.message for r in caplog.records)
+        (retry_log,) = [
+            r for r in caplog.records if "retrying once without them" in r.message
+        ]
+        # Dropping the filings changes what subscribers read: WARNING, not INFO.
+        assert retry_log.levelno == logging.WARNING
 
     def test_retry_grounding_and_citation_text_leave_the_filing_out(
         self, store, patch_pdf, monkeypatch

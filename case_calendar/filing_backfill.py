@@ -454,7 +454,7 @@ def backfill_filed_entry_ids(store: "Store") -> int:
     []. Values the guess can't use give [] — some are simply read as
     nothing usable (a deeply nested ``source_entry_ids`` decodes to no ids;
     an integer due date reads as no date), and when reading a row raises
-    (a text ``docket_id``, a BLOB where text belongs, …) the row gets []
+    (a text ``docket_id``, a BLOB title or description, …) the row gets []
     and a WARNING names it: the backfill runs inside ``Store._migrate`` on
     every open, so one bad row would otherwise stop every command. That
     includes errors SQLite itself raises while reading the row (text it

@@ -37,9 +37,10 @@ adheres to [Semantic Versioning][semver].
   amicus deadline, come from the party the deadline calls on, and pass the
   date check), or none.
   The answer is stored; nothing is guessed after that. If the extra filing
-  documents push a summary prompt past a local model's context window, the
-  summary is regenerated once without them (logged as a warning) instead of
-  showing the context-window refusal. A second filing on a
+  documents push a summary prompt past the model's context window (a local
+  model with a small window, say), the summary is regenerated once without
+  them (logged as a warning) instead of showing the context-window refusal.
+  A second filing on a
   met deadline, or a later change to a recorded filing (its PDF becoming
   available), marks the summary for regeneration; cancelling a deadline
   clears its recorded filing. **Back up the store before upgrading: the
