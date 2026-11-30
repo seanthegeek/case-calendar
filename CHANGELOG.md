@@ -43,8 +43,8 @@ adheres to [Semantic Versioning][semver].
   script's dry run — adds two columns and writes the one-time filing values
   into every deadline row** (copy the `.sqlite` file together with its
   `-wal` and `-shm` files, or run `PRAGMA wal_checkpoint(TRUNCATE)` first).
-  A deadline row whose source entry list was hand-edited into something
-  that isn't a list of ids gets no filing instead of stopping the upgrade.
+  A deadline row whose stored values the upgrade can't read gets no filing,
+  with a warning in the log naming it, instead of stopping the upgrade.
   Run `case-calendar summarize --force` afterwards: the filings credited at
   upgrade change what existing summaries can say.
 - **Two reconcile tests no longer depend on today's date.** The

@@ -221,18 +221,28 @@ def _decode_source_entry_ids(value: Optional[str]) -> list[int]:
     items that are positive integers small enough for SQLite are kept
     (``1e999`` decodes to infinity; ``99999999999999999999`` overflows an
     SQLite INTEGER; a nested list or a string is not an id). Used by
-    ``_row_to_hearing``, ``_row_to_deadline``, the case-summary getters, and
-    ``is_deadline_filing_entry``.
+    ``_row_to_hearing``, ``_row_to_deadline``, the case-summary getters,
+    ``is_deadline_filing_entry``, and ``upsert_deadline`` (which filters
+    ``filed_entry_ids`` the same way on write).
     """
     try:
         decoded = json.loads(value or "[]")
-    except (json.JSONDecodeError, TypeError, ValueError):
+    except (json.JSONDecodeError, TypeError, ValueError, RecursionError):
+        # RecursionError: a deeply nested value ("[[[[…") exhausts the
+        # decoder's recursion limit — on every read path, not just the
+        # migration.
         return []
     if not isinstance(decoded, list):
         return []
+    return _valid_entry_ids(decoded)
+
+
+def _valid_entry_ids(items: Iterable[Any]) -> list[int]:
+    """The items that can be entry ids: positive integers (not booleans)
+    small enough for an SQLite INTEGER."""
     return [
         i
-        for i in decoded
+        for i in items
         if isinstance(i, int) and not isinstance(i, bool) and 0 < i <= _MAX_SQLITE_INT
     ]
 
@@ -1673,6 +1683,10 @@ class Store:
         filed_ids = d.get("filed_entry_ids")
         if prior is None and filed_ids is None:
             filed_ids = []
+        if filed_ids is not None:
+            # Written with the same filter every reader applies, so a bad id
+            # from a caller never reaches the column.
+            filed_ids = _valid_entry_ids(filed_ids)
         # A cancelled deadline has no filing that met it: clear both columns
         # explicitly (the SQL below writes NULL for filed_for_due_at_utc on
         # cancel, which COALESCE would otherwise refuse). Without this a
@@ -1798,8 +1812,7 @@ class Store:
             "SELECT filed_entry_ids, docket_id, due_at_utc, timezone, "
             "filed_for_due_at_utc FROM deadlines "
             "WHERE case_id=? AND status='met' "
-            "AND COALESCE(significance, '') != 'minor' "
-            "AND filed_entry_ids IS NOT NULL",
+            "AND COALESCE(significance, '') != 'minor'",
             (case_id,),
         ).fetchall()
         if docket_ids is not None:

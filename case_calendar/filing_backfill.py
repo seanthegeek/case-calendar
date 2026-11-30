@@ -96,7 +96,7 @@ def _legacy_filing_candidate(deadline: dict[str, Any]) -> Optional[int]:
 
 # --- Who filed it: the party check for rows with nothing recorded ---------
 #
-# The fallback above guesses the filing from the row's last source entry, so
+# The one-time backfill guesses the filing from the row's last source entry, so
 # for those rows ONLY the guess must also come from the party the deadline
 # calls on. Without this check the store's 65 met rows on 2026-11-29 gave
 # three wrong pairings: an amici curiae brief for anthropic-v-dow's
@@ -451,49 +451,71 @@ def backfill_filed_entry_ids(store: "Store") -> int:
 
     A met, non-minor row whose guess is accepted gets [guess] and
     filed_for_due_at_utc = its current due date; every other row gets
-    [], including a row whose ``source_entry_ids`` was hand-edited into
-    something that isn't a list of ids — one bad row must not stop the
-    migration, which runs on every open and would then fail every command
-    (``store._decode_source_entry_ids`` keeps only ids it can trust). Idempotent: only NULL rows are touched (the
-    UPDATE re-checks, so a row another process already filled in is left
-    alone), and none remain after. Writes with a direct UPDATE in the
-    caller's transaction, with no stale flag. Against a store that ran this
-    branch's earlier builds, the summary reads the same filing it already
-    did; against a store from before the column, credited rows DO change
-    what the summary can say — run ``case-calendar summarize --force`` after
-    upgrading (the CHANGELOG says so). Returns the number of rows given a
-    filing.
+    []. A row whose guess raises — any hand-edited value the guess can't
+    read (a deeply nested ``source_entry_ids``, a year-1 due date, a text
+    ``docket_id``, a BLOB where text belongs, …) — also gets [], with a
+    WARNING naming it: the backfill runs inside ``Store._migrate`` on every
+    open, so one bad row would otherwise stop every command. Idempotent:
+    only NULL rows are touched (the UPDATE re-checks, so a row another
+    process already filled in is left alone), and none remain after.
+    Writes with a direct UPDATE in the caller's transaction, with no stale
+    flag. Against a store that ran this branch's earlier builds, the
+    summary reads the same filing it already did; against a store from
+    before the column, credited rows DO change what the summary can say —
+    run ``case-calendar summarize --force`` after upgrading (the CHANGELOG
+    says so). Returns the number of rows given a filing.
     """
     from .store import Store
 
     rows = store.conn.execute(
         "SELECT * FROM deadlines WHERE filed_entry_ids IS NULL"
     ).fetchall()
-    credited = 0
+    credited = emptied = 0
     for row in rows:
-        d = Store._row_to_deadline(row)
-        # _row_to_deadline already reduced an unreadable source_entry_ids
-        # to the ids it can trust (store._decode_source_entry_ids), so the
-        # guess can't trip on a hand-edited value.
-        eid = guess_filing(store, d)
-        filed = [eid] if eid is not None else []
+        due_for: Optional[str] = None
+        try:
+            d = Store._row_to_deadline(row)
+            eid = guess_filing(store, d)
+            if eid is not None:
+                due_for = d.get("due_at_utc")
+        # Deliberately broad: one row's bad data must never stop the store
+        # from opening for every command. Listing the failure shapes lost
+        # three times (RecursionError, OverflowError, ValueError, TypeError
+        # from different hand-edited columns), so each row is isolated
+        # instead and the bad one gets [] with a WARNING.
+        except Exception as exc:  # noqa: BLE001 — see the comment above
+            log.warning(
+                "filed_entry_ids backfill: can't read deadline case=%s key=%r "
+                "(%s: %s); recording no filing for it",
+                row["case_id"],
+                row["deadline_key"],
+                type(exc).__name__,
+                str(exc)[:200],
+            )
+            eid = None
         cur = store.conn.execute(
             "UPDATE deadlines SET filed_entry_ids=?, filed_for_due_at_utc=? "
             "WHERE case_id=? AND deadline_key=? AND filed_entry_ids IS NULL",
             (
-                json.dumps(filed),
-                d.get("due_at_utc") if eid is not None else None,
-                d["case_id"],
-                d["deadline_key"],
+                json.dumps([eid] if eid is not None else []),
+                due_for,
+                row["case_id"],
+                row["deadline_key"],
             ),
         )
-        credited += eid is not None and cur.rowcount == 1
+        if cur.rowcount == 1:
+            if eid is not None:
+                credited += 1
+            else:
+                emptied += 1
     if rows:
         log.info(
             "filed_entry_ids backfill: %d deadline row(s) had no value; %d given "
-            "the filing the audited heuristics credit, %d set to []",
+            "the filing the audited heuristics credit, %d set to [], %d already "
+            "filled in by another process",
             len(rows),
             credited,
-            len(rows) - credited,
+            emptied,
+            len(rows) - credited - emptied,
         )
     return credited

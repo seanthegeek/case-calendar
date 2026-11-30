@@ -312,3 +312,136 @@ def test_backfill_skips_a_row_another_process_filled_in(tmp_path, monkeypatch):
     values = _values(path)
     assert values["govt-memo"] == ([777], DUE)
     assert values["govt-response"] == ([2], DUE)
+
+
+# Hand-edited values the guess can't read (review round 8, shapes.py). Each
+# is applied to ONE row; that row must get [] with a WARNING while the store
+# still opens and the other rows keep their filings. Rather than recognise
+# each shape, the backfill isolates every row.
+# The last field says whether the guess raises (isolated with a WARNING) or
+# reads the value as "nothing usable" on its own (the decoder returns [] for
+# a deeply nested list; an integer due date reads as no date).
+_UNREADABLE_ROW_EDITS = [
+    ("source_entry_ids deeply nested", "source_entry_ids", "[" * 100000, False),
+    ("due_at_utc year 1", "due_at_utc", "0001-01-01T00:00:00+00:00", True),
+    (
+        "due_at_utc year 9999 east of UTC",
+        "due_at_utc",
+        "9999-12-31T23:59:59+00:00",
+        True,
+    ),
+    ("docket_id text", "docket_id", "abc", True),
+    ("timezone blob", "timezone", b"\xff", True),
+    ("title blob", "title", b"x", True),
+    ("due_at_utc int", "due_at_utc", 5, False),
+]
+
+
+@pytest.mark.parametrize(
+    "label,column,value,raises",
+    _UNREADABLE_ROW_EDITS,
+    ids=[e[0] for e in _UNREADABLE_ROW_EDITS],
+)
+def test_unreadable_row_gets_empty_list(tmp_path, caplog, label, column, value, raises):
+    import logging
+
+    path = tmp_path / "s.sqlite"
+    s = Store(path)
+    _seed(s)
+    # A second row like govt-response; only this one gets broken.
+    s.upsert_deadline(
+        dict(must(s.get_deadline("c", "govt-response")), deadline_key="govt-bad")
+    )
+    s.conn.execute(
+        "UPDATE deadlines SET filed_entry_ids=NULL, filed_for_due_at_utc=NULL"
+    )
+    s.conn.commit()
+    s.close()
+    c = sqlite3.connect(path)
+    extra = ", timezone='Asia/Tokyo'" if "9999" in label else ""
+    c.execute(
+        f"UPDATE deadlines SET {column}=?{extra} WHERE deadline_key='govt-bad'",
+        (value,),
+    )
+    c.commit()
+    c.close()
+    with caplog.at_level(logging.WARNING, logger="case_calendar.filing_backfill"):
+        Store(path).close()  # must not raise
+    values = _values(path)
+    assert values["govt-bad"] == ([], None)
+    assert values["govt-response"] == ([2], DUE)
+    warnings = [r.message for r in caplog.records if r.levelno == logging.WARNING]
+    warned = any("key='govt-bad'" in w and "recording no filing" in w for w in warnings)
+    assert warned is raises
+
+
+@pytest.mark.parametrize(
+    "table,column,value",
+    [
+        ("entries", "description", b"RESPONSE in Opposition by USA"),
+        ("dockets", "case_name", b"A v. B"),
+    ],
+)
+def test_unreadable_entry_or_docket_value_isolated_too(
+    tmp_path, caplog, table, column, value
+):
+    import logging
+
+    path = _old_schema_store(tmp_path, drop_columns=False)
+    c = sqlite3.connect(path)
+    c.execute(f"UPDATE {table} SET {column}=?", (value,))
+    c.commit()
+    c.close()
+    with caplog.at_level(logging.WARNING, logger="case_calendar.filing_backfill"):
+        Store(path).close()
+    assert all(v == ([], None) for v in _values(path).values())
+    assert any("recording no filing" in r.message for r in caplog.records)
+
+
+def test_decoder_survives_a_deeply_nested_value():
+    from case_calendar.store import _decode_source_entry_ids
+
+    assert _decode_source_entry_ids("[" * 100000) == []
+
+
+def test_upsert_filters_filed_entry_ids_on_write(tmp_path):
+    s = Store(tmp_path / "s.sqlite")
+    _seed(s)
+    row = must(s.get_deadline("c", "govt-response"))
+    s.upsert_deadline(
+        dict(row, filed_entry_ids=[2, "x", True, -1, 2**70], filed_for_due_at_utc=DUE)
+    )
+    raw = s.conn.execute(
+        "SELECT filed_entry_ids FROM deadlines WHERE deadline_key='govt-response'"
+    ).fetchone()[0]
+    assert json.loads(raw) == [2]
+    s.close()
+
+
+def test_backfill_log_counts_only_rows_it_wrote(tmp_path, monkeypatch, caplog):
+    # Another process fills a row between the backfill's read and its write:
+    # that row is neither credited nor "set to []" by this process.
+    import logging
+
+    import case_calendar.filing_backfill as fb
+
+    path = _old_schema_store(tmp_path, drop_columns=False)
+    real = fb.guess_filing
+
+    def racing(store, d):
+        store.conn.execute(
+            "UPDATE deadlines SET filed_entry_ids='[77]' WHERE deadline_key='govt-memo'"
+        )
+        return real(store, d)
+
+    monkeypatch.setattr(fb, "guess_filing", racing)
+    with caplog.at_level(logging.INFO, logger="case_calendar.filing_backfill"):
+        Store(path).close()
+    (line,) = [
+        r.message for r in caplog.records if "filed_entry_ids backfill:" in r.message
+    ]
+    assert line == (
+        "filed_entry_ids backfill: 5 deadline row(s) had no value; 1 given the filing "
+        "the audited heuristics credit, 3 set to [], 1 already filled in by another "
+        "process"
+    )

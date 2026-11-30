@@ -1842,6 +1842,15 @@ def _party_filing_flag(action: dict[str, Any]) -> bool:
     return action.get("party_filing") is True
 
 
+def _party_filing_outcome(action: dict[str, Any]) -> str:
+    """``"true"``, ``"false"`` (present but not a literal true), or
+    ``"missing"`` — what every MARK_FILED log line reports, so a grep for
+    ``party_filing=missing`` shows whether the model returns the field."""
+    if "party_filing" not in action:
+        return "missing"
+    return "true" if _party_filing_flag(action) else "false"
+
+
 def _record_filing(row: dict[str, Any], eid: int) -> tuple[list[int], Optional[str]]:
     """``(filed_entry_ids, filed_for_due_at_utc)`` after recording ``eid``
     as a filing that met ``row`` at its CURRENT due date.
@@ -1907,37 +1916,6 @@ class CaseSyncer:
     def __init__(self, cl: CourtListener, store: Store):
         self.cl = cl
         self.store = store
-        # How the model answered party_filing on MARK_FILED actions this
-        # sync (see _count_party_filing / _log_party_filing_counts).
-        self.party_filing_counts = {"true": 0, "false": 0, "missing": 0}
-
-    def _count_party_filing(self, action: dict[str, Any]) -> None:
-        """Tally the model's ``party_filing`` answer on a MARK_FILED: true,
-        false (anything present but not true), or missing. A run of
-        "missing" means the model isn't following the field — the way to
-        tell whether filings are being recorded at all."""
-        if "party_filing" not in action:
-            self.party_filing_counts["missing"] += 1
-        elif _party_filing_flag(action):
-            self.party_filing_counts["true"] += 1
-        else:
-            self.party_filing_counts["false"] += 1
-
-    def log_party_filing_counts(self, scope: str) -> None:
-        """Log the tally since the last call as one INFO line, then reset it.
-        ``sync_case`` calls it at the end of each case (``scope`` "case=…");
-        the webhook receiver calls it once per delivery (it never runs
-        ``sync_case``). Each tally is logged once, by whichever path built it."""
-        counts = self.party_filing_counts
-        if any(counts.values()):
-            log.info(
-                "MARK_FILED party_filing answers for %s: %d true, %d false, %d missing",
-                scope,
-                counts["true"],
-                counts["false"],
-                counts["missing"],
-            )
-        self.party_filing_counts = {"true": 0, "false": 0, "missing": 0}
 
     # --- shared helpers (used by polling sync_case AND the webhook server) ---
 
@@ -2494,7 +2472,6 @@ class CaseSyncer:
         # deadline on a quiet docket stuck at 'pending' forever after its
         # date passed.
         stats["auto_passed"] = self._auto_mark_passed_stale(case.case_id)
-        self.log_party_filing_counts(f"case={case.case_id}")
         return stats
 
     def _docket_record_ids(self, docket_id: int) -> list[int]:
@@ -3343,19 +3320,24 @@ class CaseSyncer:
             )
         elif atype == "MARK_FILED":
             merged["status"] = "met"
-            self._count_party_filing(action)
-            filed_eid = self._verify_filed_entry_id(
-                case.case_id, deadline, action, recent_entries or []
+            usable_eid = self._verify_filed_entry_id(action, recent_entries or [])
+            filed_eid = usable_eid if _party_filing_flag(action) else None
+            log.info(
+                "MARK_FILED party_filing=%s case=%s key=%r entry=%r source=verify — %s",
+                _party_filing_outcome(action),
+                case.case_id,
+                deadline.get("deadline_key"),
+                action.get("entry_id"),
+                "recording the filing"
+                if filed_eid is not None
+                else "marking met without recording a filing"
+                + (
+                    ""
+                    if usable_eid is not None
+                    else " (entry_id missing, malformed, or not among the "
+                    f"{len(recent_entries or [])} recent entries shown)"
+                ),
             )
-            if filed_eid is not None and not _party_filing_flag(action):
-                log.info(
-                    "verify_deadline MARK_FILED without party_filing=true: "
-                    "case=%s key=%r entry=%s — marking met without recording it",
-                    case.case_id,
-                    deadline.get("deadline_key"),
-                    filed_eid,
-                )
-                filed_eid = None
             if filed_eid is not None:
                 filed, filed_for = _record_filing(deadline, filed_eid)
                 merged["filed_entry_ids"] = filed
@@ -3409,8 +3391,6 @@ class CaseSyncer:
 
     @staticmethod
     def _verify_filed_entry_id(
-        case_id: str,
-        deadline: dict[str, Any],
         action: dict[str, Any],
         recent_entries: list[dict[str, Any]],
     ) -> Optional[int]:
@@ -3425,7 +3405,8 @@ class CaseSyncer:
         become entry 5), and not other Unicode digits ("²", "٣", full-width
         "１２"). A negative integer parses but never matches a shown entry id.
         A missing, malformed, or unseen id records no filing (``[]``; the
-        deadline is still marked met) and logs at INFO.
+        deadline is still marked met); the caller's MARK_FILED log line says
+        so.
         """
         raw = action.get("entry_id")
         eid: Optional[int] = None
@@ -3436,18 +3417,7 @@ class CaseSyncer:
             # and full-width "１２".
             eid = int(raw.strip())
         shown = {e.get("entry_id") for e in recent_entries}
-        if eid is not None and eid in shown:
-            return eid
-        log.info(
-            "verify_deadline MARK_FILED without a usable entry_id (got %r; "
-            "must be one of the %d recent entries shown): case=%s key=%r — "
-            "marking met without recording the filing",
-            raw,
-            len(shown),
-            case_id,
-            deadline.get("deadline_key"),
-        )
-        return None
+        return eid if eid is not None and eid in shown else None
 
     def mark_passed_deadlines(self, case_ids: Iterable[str]) -> list[str]:
         """Run the past-due deadline sweep over several cases.
@@ -4117,23 +4087,27 @@ class CaseSyncer:
                 # motion; the model reads the whole entry, which no rule over
                 # the docket text can match. Otherwise the row is still met,
                 # with nothing new recorded.
-                self._count_party_filing(action)
-                if _party_filing_flag(action):
+                recording = _party_filing_flag(action)
+                log.info(
+                    "MARK_FILED party_filing=%s case=%s key=%r entry=%s "
+                    "source=extractor — %s",
+                    _party_filing_outcome(action),
+                    case.case_id,
+                    key,
+                    eid,
+                    "recording the filing"
+                    if recording
+                    else "marking met without recording a filing",
+                )
+                if recording:
                     filed, filed_for = _record_filing(existing, eid)
                     merged.update(filed_entry_ids=filed, filed_for_due_at_utc=filed_for)
-                else:
-                    log.info(
-                        "MARK_FILED without party_filing=true: case=%s key=%r "
-                        "entry=%s — marking met without recording the filing",
-                        case.case_id,
-                        key,
-                        eid,
-                    )
                 self.store.upsert_deadline(merged)
             else:
                 log.info(
-                    "MARK_FILED on unknown key (no row to update): "
-                    "case=%s key=%r entry=%s",
+                    "MARK_FILED party_filing=%s case=%s key=%r entry=%s "
+                    "source=extractor — unknown key, no row to update",
+                    _party_filing_outcome(action),
                     case.case_id,
                     key,
                     entry["id"],

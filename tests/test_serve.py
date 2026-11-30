@@ -20,7 +20,7 @@ from case_calendar.serve import WebhookServer
 from case_calendar.store import Store
 from case_calendar.sync import CaseConfig
 
-from .conftest import FakeCourtListener, must
+from .conftest import FakeCourtListener
 
 
 @pytest.fixture
@@ -853,62 +853,3 @@ class TestServeFunction:
                 store=store,
                 cl=cl,
             )
-
-
-class TestPartyFilingTallyOnWebhooks:
-    """The receiver never runs sync_case, so it logs the party_filing tally
-    itself — once per delivery — instead of letting it pile up unlogged."""
-
-    def test_delivery_logs_and_resets_the_tally(
-        self, store: Store, case, monkeypatch, caplog
-    ):
-        import logging
-
-        def extract(*, entry, **_):
-            if entry["id"] == 1:
-                return [
-                    {
-                        "type": "ADD_DEADLINE",
-                        "deadline_key": "govt-response",
-                        "title": "Government response",
-                        "local_date": "2026-06-04",
-                    }
-                ]
-            return [
-                {
-                    "type": "MARK_FILED",
-                    "deadline_key": "govt-response",
-                    "party_filing": True,
-                }
-            ]
-
-        monkeypatch.setattr(llm_mod, "extract_actions", extract)
-        server, url, secret = _start_server(store=store, case=case, cl=_make_cl())
-        try:
-            with caplog.at_level(logging.INFO, logger="case_calendar.sync"):
-                status, _ = _post(
-                    f"{url}/webhooks/case-calendar/{secret}",
-                    _docket_alert(
-                        [
-                            _sample_entry(1, desc="ORDER: response due by 6/4/2026"),
-                            _sample_entry(2, desc="RESPONSE in Opposition by USA"),
-                        ]
-                    ),
-                    headers={"Idempotency-Key": "k-tally-1"},
-                )
-            counts_after = dict(server.syncer.party_filing_counts)
-        finally:
-            server.shutdown()
-            server.server_close()
-        assert status == 200
-        lines = [
-            r.message for r in caplog.records if "party_filing answers for" in r.message
-        ]
-        assert lines == [
-            "MARK_FILED party_filing answers for webhook delivery: 1 true, 0 false, "
-            "0 missing"
-        ]
-        assert counts_after == {"true": 0, "false": 0, "missing": 0}
-        assert must(store.get_deadline("us-v-x", "govt-response"))[
-            "filed_entry_ids"
-        ] == [2]

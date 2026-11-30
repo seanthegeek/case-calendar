@@ -3262,9 +3262,9 @@ class TestDeadlineExtraction:
                 _entry(1, "RESPONSE brief filed (briefing schedule complete)"),
             )
         assert store.get_deadlines("us-v-x") == []
-        assert any("MARK_FILED on unknown key" in r.message for r in caplog.records), [
-            r.message for r in caplog.records
-        ]
+        assert any(
+            "unknown key, no row to update" in r.message for r in caplog.records
+        ), [r.message for r in caplog.records]
 
     def test_reschedule_deadline_without_local_date_keeps_existing_date(
         self,
@@ -8067,7 +8067,10 @@ class TestDeadlineFiledEntryIds:
         assert d["filed_entry_ids"] == []  # "none recorded", never NULL
         assert d["source_entry_ids"] == [99]
         assert any(
-            "MARK_FILED without a usable entry_id" in r.message for r in caplog.records
+            "MARK_FILED party_filing=missing" in r.message
+            and "source=verify" in r.message
+            and "entry_id missing, malformed, or not among" in r.message
+            for r in caplog.records
         )
 
     _OLD = "2026-01-06T21:00:00+00:00"
@@ -8272,17 +8275,10 @@ class TestDeadlineFilingReviewFixes:
         import json as _json
 
         shown = [{"entry_id": 5}, {"entry_id": 55}, {"entry_id": 3}, {"entry_id": 12}]
-        out = CaseSyncer._verify_filed_entry_id(
-            "c", {"deadline_key": "k"}, {"entry_id": raw}, shown
-        )
+        out = CaseSyncer._verify_filed_entry_id({"entry_id": raw}, shown)
         assert out == expected
         for text in ('{"entry_id": 1e999}', '{"entry_id": Infinity}'):
-            assert (
-                CaseSyncer._verify_filed_entry_id(
-                    "c", {"deadline_key": "k"}, _json.loads(text), shown
-                )
-                is None
-            )
+            assert CaseSyncer._verify_filed_entry_id(_json.loads(text), shown) is None
 
     def test_filing_on_another_groups_deadline_does_not_flag_this_group(
         self, store, case, monkeypatch
@@ -8331,10 +8327,11 @@ class TestDeadlineFilingReviewFixes:
         assert store.is_summary_stale("us-v-x", *group) is True
 
 
-class TestFiledEntryIdsThreeStates:
-    """NULL = the row predates the column (the summary may guess its filing);
-    [] = no filing recorded; a list = recorded. Only pre-column rows are
-    ever guessed."""
+class TestNewRowsAreNeverGuessed:
+    """``filed_entry_ids`` is ``[]`` (none recorded) or a recorded list. A row
+    created after the column exists starts at ``[]`` and is never given a
+    guessed filing; only the migration's one-time backfill guesses, for rows
+    that predate the column."""
 
     KEY = "govt-response-to-motion"
     ADD = {
@@ -8903,12 +8900,56 @@ class TestCancellationClearsTheFiling:
         assert entries == [] and "filed_on" not in rows[0]
 
 
-class TestPartyFilingCounts:
-    """Each sync logs how the model answered party_filing — the way to tell
-    whether filings are being recorded at all."""
+class TestMarkFiledLogLine:
+    """Every MARK_FILED logs one INFO line with ``party_filing=true|false|
+    missing``, case, key and entry — on every path (sync, serve, reconcile,
+    scripts), so ``grep party_filing=missing`` shows whether the model
+    returns the flag."""
 
-    def test_counts_true_false_and_missing_and_logs_them(
-        self, store, monkeypatch, caplog
+    def _lines(self, caplog):
+        return [
+            r.message for r in caplog.records if "MARK_FILED party_filing=" in r.message
+        ]
+
+    @pytest.mark.parametrize(
+        "flag,outcome,recorded",
+        [(True, "true", [2]), (False, "false", []), ("missing", "missing", [])],
+    )
+    def test_extractor_logs_the_outcome(
+        self, store, monkeypatch, caplog, flag, outcome, recorded
+    ):
+        import logging
+
+        mark: dict = {"type": "MARK_FILED", "deadline_key": _KEY}
+        if flag != "missing":
+            mark["party_filing"] = flag
+        with caplog.at_level(logging.INFO, logger="case_calendar.sync"):
+            _filing_run(
+                store,
+                monkeypatch,
+                {1: [_ADD], 2: [mark]},
+                [
+                    _entry(1, "ORDER: response due by 6/4/2026", "2026-05-20"),
+                    _entry(2, "RESPONSE in Opposition by USA", "2026-06-03"),
+                ],
+            )
+        assert self._lines(caplog) == [
+            f"MARK_FILED party_filing={outcome} case=us-v-x key={_KEY!r} entry=2 "
+            "source=extractor — "
+            + (
+                "recording the filing"
+                if recorded
+                else "marking met without recording a filing"
+            )
+        ]
+        assert must(store.get_deadline("us-v-x", _KEY))["filed_entry_ids"] == recorded
+
+    @pytest.mark.parametrize(
+        "flag,outcome,recorded",
+        [(True, "true", [2]), (False, "false", []), ("missing", "missing", [])],
+    )
+    def test_verify_logs_the_outcome(
+        self, store, monkeypatch, caplog, flag, outcome, recorded
     ):
         import logging
 
@@ -8916,69 +8957,114 @@ class TestPartyFilingCounts:
             store,
             monkeypatch,
             {1: [_ADD]},
-            [_entry(1, "ORDER: response due by 6/4/2026", "2026-05-20")],
-        )
-        for action in (
-            {"type": "MARK_FILED", "party_filing": True},
-            {"type": "MARK_FILED", "party_filing": False},
-            {"type": "MARK_FILED", "party_filing": "true"},
-            {"type": "MARK_FILED"},
-        ):
-            syncer._count_party_filing(action)
-        assert syncer.party_filing_counts == {"true": 1, "false": 2, "missing": 1}
-        with caplog.at_level(logging.INFO, logger="case_calendar.sync"):
-            syncer.log_party_filing_counts("case=us-v-x")
-        assert any(
-            "party_filing answers for case=us-v-x: 1 true, 2 false, 1 missing"
-            in r.message
-            for r in caplog.records
-        )
-        assert syncer.party_filing_counts == {"true": 0, "false": 0, "missing": 0}
-        caplog.clear()
-        with caplog.at_level(logging.INFO, logger="case_calendar.sync"):
-            syncer.log_party_filing_counts("case=us-v-x")  # nothing to report
-        assert not caplog.records
-
-    def test_both_paths_count(self, store, monkeypatch):
-        mark = {"type": "MARK_FILED", "deadline_key": _KEY}
-        syncer, case = _filing_run(
-            store,
-            monkeypatch,
-            {1: [_ADD], 2: [mark]},
             [
                 _entry(1, "ORDER: response due by 6/4/2026", "2026-05-20"),
                 _entry(2, "RESPONSE in Opposition by USA", "2026-06-03"),
             ],
         )
-        syncer._apply_verify_deadline_action(
-            case,
-            100,
-            "America/New_York",
-            must(store.get_deadline("us-v-x", _KEY)),
-            {"type": "MARK_FILED", "entry_id": 2, "party_filing": False},
-            recent_entries=[{"entry_id": 2}],
-        )
-        assert syncer.party_filing_counts == {"true": 0, "false": 1, "missing": 1}
+        action: dict = {"type": "MARK_FILED", "entry_id": 2}
+        if flag != "missing":
+            action["party_filing"] = flag
+        with caplog.at_level(logging.INFO, logger="case_calendar.sync"):
+            syncer._apply_verify_deadline_action(
+                case,
+                100,
+                "America/New_York",
+                must(store.get_deadline("us-v-x", _KEY)),
+                action,
+                recent_entries=[{"entry_id": 2}],
+            )
+        assert self._lines(caplog) == [
+            f"MARK_FILED party_filing={outcome} case=us-v-x key={_KEY!r} entry=2 "
+            "source=verify — "
+            + (
+                "recording the filing"
+                if recorded
+                else "marking met without recording a filing"
+            )
+        ]
+        assert must(store.get_deadline("us-v-x", _KEY))["filed_entry_ids"] == recorded
 
-    def test_sync_case_logs_and_resets_the_counts(self, store, monkeypatch, caplog):
+    def test_unknown_key_logs_the_outcome_too(self, store, monkeypatch, caplog):
         import logging
 
-        mark = {"type": "MARK_FILED", "deadline_key": _KEY}
-        make_llm_stub(monkeypatch, by_entry={1: [_ADD], 2: [mark]})
+        with caplog.at_level(logging.INFO, logger="case_calendar.sync"):
+            _filing_run(
+                store,
+                monkeypatch,
+                {
+                    2: [
+                        {
+                            "type": "MARK_FILED",
+                            "deadline_key": "ghost",
+                            "party_filing": True,
+                        }
+                    ]
+                },
+                [_entry(2, "RESPONSE in Opposition by USA", "2026-06-03")],
+            )
+        assert self._lines(caplog) == [
+            "MARK_FILED party_filing=true case=us-v-x key='ghost' entry=2 "
+            "source=extractor — unknown key, no row to update"
+        ]
+
+    def test_reconcile_path_logs_the_line(self, store, monkeypatch, caplog):
+        # reconcile_placeholders runs process_entry without sync_case or the
+        # webhook receiver; the per-action line is logged there too.
+        import logging
+
         case = CaseConfig(
             case_id="us-v-x", name="United States v. X", dockets=[100], calendar="cyber"
         )
         cl = FakeCourtListener(
-            dockets={100: _docket()},
-            entries={
-                100: [
-                    _entry(1, "ORDER: response due by 6/4/2026", "2026-05-20"),
-                    _entry(2, "RESPONSE in Opposition by USA", "2026-06-03"),
+            dockets={100: _docket()}, entries={100: [_placeholder_entry(42)]}
+        )
+        make_llm_stub(
+            monkeypatch, by_entry={42: [{"type": "IGNORE", "reason": "stub"}]}
+        )
+        CaseSyncer(cl, store).sync_case(case)
+        store.upsert_deadline(
+            {
+                "case_id": "us-v-x",
+                "deadline_key": "govt-response",
+                "title": "Government response",
+                "due_at_utc": "2026-06-04T21:00:00+00:00",
+                "timezone": "America/New_York",
+                "status": "pending",
+                "significance": "major",
+                "docket_id": 100,
+                "source_entry_ids": [1],
+            }
+        )
+        store.conn.execute(
+            "UPDATE entries SET processed_at='2026-05-20T17:54:00+00:00' WHERE entry_id=42"
+        )
+        store.conn.commit()
+        make_llm_stub(
+            monkeypatch,
+            by_entry={
+                42: [
+                    {
+                        "type": "MARK_FILED",
+                        "deadline_key": "govt-response",
+                        "party_filing": True,
+                    }
                 ]
             },
         )
-        syncer = CaseSyncer(cl, store)
+        cl = FakeCourtListener(
+            dockets={100: _docket()}, entry_by_id={42: _enriched_entry(42)}
+        )
         with caplog.at_level(logging.INFO, logger="case_calendar.sync"):
-            syncer.sync_case(case)
-        assert any("0 true, 0 false, 1 missing" in r.message for r in caplog.records)
-        assert syncer.party_filing_counts == {"true": 0, "false": 0, "missing": 0}
+            CaseSyncer(cl, store).reconcile_placeholders(
+                case,
+                filed_after="2026-05-01",
+                now=datetime(2026, 5, 20, 19, 0, tzinfo=timezone.utc),
+            )
+        assert self._lines(caplog) == [
+            "MARK_FILED party_filing=true case=us-v-x key='govt-response' entry=42 "
+            "source=extractor — recording the filing"
+        ]
+        assert must(store.get_deadline("us-v-x", "govt-response"))[
+            "filed_entry_ids"
+        ] == [42]
