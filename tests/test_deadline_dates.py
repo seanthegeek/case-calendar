@@ -1,5 +1,6 @@
-"""Tests for case_calendar/deadline_dates.py: a deadline's court-local due
-date, the filing date check, and the due-date tie of a recorded filing."""
+"""Tests for case_calendar/deadline_dates.py: reading a deadline's court-local
+due date when the stored value is out of the range Python dates can hold.
+(The filing-date check and the due-date tie are tested in test_summary.py.)"""
 
 from __future__ import annotations
 

@@ -232,7 +232,7 @@ def test_backfill_with_no_null_rows_does_nothing(tmp_path):
     ],
 )
 def test_one_malformed_row_cannot_stop_the_store_opening(tmp_path, bad):
-    # The backfill runs inside Store.__init__; an exception there rolled the
+    # The backfill runs while the store opens; an exception there rolled the
     # migration back and failed every later open — every command stopped.
     path = tmp_path / "s.sqlite"
     s = Store(path)
@@ -442,8 +442,52 @@ def test_backfill_log_counts_only_rows_it_wrote(tmp_path, monkeypatch, caplog):
     assert line == (
         "filed_entry_ids backfill: 5 deadline row(s) had no value; 1 given the filing "
         "the audited heuristics credit, 3 set to [], 1 already filled in by another "
-        "process"
+        "process, 0 deleted by another process"
     )
+
+
+def test_row_deleted_mid_backfill_is_skipped_not_reported_as_a_failure(
+    tmp_path, monkeypatch, caplog
+):
+    # Another process deletes a row after the backfill read its rowid but
+    # before it read the row: that is not a read failure (no WARNING) and not
+    # "filled in by another process" — it is counted as deleted, and every
+    # remaining row is still back-filled.
+    import logging
+
+    import case_calendar.filing_backfill as fb
+
+    path = _old_schema_store(tmp_path, drop_columns=False)
+    real = fb.guess_filing
+    deleted: list[str] = []
+
+    def deleting(store, d):
+        if not deleted:
+            (rowid, key) = store.conn.execute(
+                "SELECT rowid, deadline_key FROM deadlines "
+                "WHERE filed_entry_ids IS NULL AND deadline_key != ? "
+                "ORDER BY rowid DESC LIMIT 1",
+                (d["deadline_key"],),
+            ).fetchone()
+            store.conn.execute("DELETE FROM deadlines WHERE rowid=?", (rowid,))
+            deleted.append(key)
+        return real(store, d)
+
+    monkeypatch.setattr(fb, "guess_filing", deleting)
+    with caplog.at_level(logging.INFO, logger="case_calendar.filing_backfill"):
+        Store(path).close()
+    assert len(deleted) == 1
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+    (line,) = [
+        r.message for r in caplog.records if "filed_entry_ids backfill:" in r.message
+    ]
+    assert line.endswith(
+        "0 already filled in by another process, 1 deleted by another process"
+    )
+    values = _values(path)
+    assert deleted[0] not in values
+    assert all(v != (None, None) for v in values.values())
+    assert values == {k: v for k, v in EXPECTED.items() if k != deleted[0]}
 
 
 def test_database_error_reading_one_row_gives_that_row_empty_list(

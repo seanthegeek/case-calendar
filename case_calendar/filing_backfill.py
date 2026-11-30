@@ -460,7 +460,7 @@ def backfill_filed_entry_ids(store: "Store") -> int:
     includes errors SQLite itself raises while reading the row (text it
     can't decode as UTF-8 raises OperationalError), so read errors are not
     split out by class. A failure outside the per-row read — the UPDATE
-    that writes the answer, or the commit in ``Store.__init__`` — still
+    that writes the answer, or the commit in ``Store._open`` — still
     aborts the whole migration, which is rolled back and retried on the next
     open. Idempotent:
     only NULL rows are touched (the UPDATE re-checks, so a row another
@@ -484,7 +484,7 @@ def backfill_filed_entry_ids(store: "Store") -> int:
             "SELECT rowid FROM deadlines WHERE filed_entry_ids IS NULL"
         ).fetchall()
     ]
-    credited = emptied = 0
+    credited = emptied = gone = 0
     for rowid in rowids:
         due_for: Optional[str] = None
         label = f"rowid={rowid}"
@@ -492,6 +492,11 @@ def backfill_filed_entry_ids(store: "Store") -> int:
             row = store.conn.execute(
                 "SELECT * FROM deadlines WHERE rowid=?", (rowid,)
             ).fetchone()
+            if row is None:
+                # Deleted by another process since the rowid read: there is
+                # nothing to back-fill, and it is not a read failure.
+                gone += 1
+                continue
             label = f"case={row['case_id']} key={row['deadline_key']!r}"
             d = Store._row_to_deadline(row)
             eid = guess_filing(store, d)
@@ -509,7 +514,7 @@ def backfill_filed_entry_ids(store: "Store") -> int:
         # guessed later from a source list that may have moved since —
         # exactly what freezing the guess prevents. A real environment
         # failure still aborts the whole migration, because the UPDATE below
-        # and Store.__init__'s commit sit outside this catch.
+        # and Store._open's commit sit outside this catch.
         except Exception as exc:  # noqa: BLE001 — see the comment above
             log.warning(
                 "filed_entry_ids backfill: can't read deadline %s (%s: %s); "
@@ -533,10 +538,11 @@ def backfill_filed_entry_ids(store: "Store") -> int:
         log.info(
             "filed_entry_ids backfill: %d deadline row(s) had no value; %d given "
             "the filing the audited heuristics credit, %d set to [], %d already "
-            "filled in by another process",
+            "filled in by another process, %d deleted by another process",
             len(rowids),
             credited,
             emptied,
-            len(rowids) - credited - emptied,
+            len(rowids) - credited - emptied - gone,
+            gone,
         )
     return credited
