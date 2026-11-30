@@ -33,9 +33,9 @@ adheres to [Semantic Versioning][semver].
   this change get their filing once, when the upgraded code first opens the
   store: the deadline's last source entry, judged by rules checked against
   every such deadline in the maintainer's store (it must name a filer the
-  rules can read,
-  not be court-issued, be an amicus brief only for an amicus deadline, come
-  from the party the deadline calls on, and pass the date check), or none.
+  rules can read, not be court-issued, be an amicus brief only for an
+  amicus deadline, come from the party the deadline calls on, and pass the
+  date check), or none.
   The answer is stored; nothing is guessed after that. A second filing on a
   met deadline, or a later change to a recorded filing (its PDF becoming
   available), marks the summary for regeneration; cancelling a deadline
@@ -45,9 +45,10 @@ adheres to [Semantic Versioning][semver].
   into every deadline row** (copy the `.sqlite` file together with its
   `-wal` and `-shm` files, or run `PRAGMA wal_checkpoint(TRUNCATE)` first).
   A deadline row whose stored values the upgrade can't use gets no filing
-  instead of stopping the upgrade (with a warning in the log when reading
-  the row fails outright); a database error stops the upgrade instead, and
-  the next open retries it.
+  instead of stopping the upgrade, with a warning in the log when reading
+  the row fails outright (including text SQLite can't decode). A failure
+  while writing the results stops the upgrade, which is rolled back and
+  retried on the next open.
   Run `case-calendar summarize --force` afterwards: the filings credited at
   upgrade change what existing summaries can say.
 - **Two reconcile tests no longer depend on today's date.** The

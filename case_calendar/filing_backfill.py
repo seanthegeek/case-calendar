@@ -34,7 +34,6 @@ from __future__ import annotations
 import json
 import logging
 import re
-import sqlite3
 from typing import TYPE_CHECKING, Any, Optional
 
 from .deadline_dates import filing_timing
@@ -457,9 +456,13 @@ def backfill_filed_entry_ids(store: "Store") -> int:
     an integer due date reads as no date), and when reading a row raises
     (a text ``docket_id``, a BLOB where text belongs, …) the row gets []
     and a WARNING names it: the backfill runs inside ``Store._migrate`` on
-    every open, so one bad row would otherwise stop every command. A
-    database error is the exception: it aborts the migration (rolled back,
-    rows left NULL) so the next open retries. Idempotent:
+    every open, so one bad row would otherwise stop every command. That
+    includes errors SQLite itself raises while reading the row (text it
+    can't decode as UTF-8 raises OperationalError), so read errors are not
+    split out by class. A failure outside the per-row read — the UPDATE
+    that writes the answer, or the commit in ``Store.__init__`` — still
+    aborts the whole migration, which is rolled back and retried on the next
+    open. Idempotent:
     only NULL rows are touched (the UPDATE re-checks, so a row another
     process already filled in is left alone), and none remain after.
     Writes with a direct UPDATE in the caller's transaction, with no stale
@@ -471,61 +474,69 @@ def backfill_filed_entry_ids(store: "Store") -> int:
     """
     from .store import Store
 
-    rows = store.conn.execute(
-        "SELECT * FROM deadlines WHERE filed_entry_ids IS NULL"
-    ).fetchall()
+    # Read only the rowids up front: an integer column SQLite can always
+    # return. Each row's other columns are read inside its own try, so a
+    # value SQLite can't even decode (invalid UTF-8 in a TEXT column raises
+    # OperationalError on fetch) fails that row alone.
+    rowids = [
+        r[0]
+        for r in store.conn.execute(
+            "SELECT rowid FROM deadlines WHERE filed_entry_ids IS NULL"
+        ).fetchall()
+    ]
     credited = emptied = 0
-    for row in rows:
+    for rowid in rowids:
         due_for: Optional[str] = None
+        label = f"rowid={rowid}"
         try:
+            row = store.conn.execute(
+                "SELECT * FROM deadlines WHERE rowid=?", (rowid,)
+            ).fetchone()
+            label = f"case={row['case_id']} key={row['deadline_key']!r}"
             d = Store._row_to_deadline(row)
             eid = guess_filing(store, d)
             if eid is not None:
                 due_for = d.get("due_at_utc")
-        # A database error (locked, I/O, schema) is about the environment,
-        # not this row: freezing it as [] would make the miss permanent.
-        # Let it abort the migration — the backfill's UPDATEs are rolled
-        # back, leaving the rows NULL — so the next open retries it.
-        except sqlite3.Error:
-            raise
-        # Deliberately broad otherwise: one row's bad data must never stop
-        # the store from opening for every command. Listing the failure shapes lost
-        # three times (RecursionError, OverflowError, ValueError, TypeError
-        # from different hand-edited columns), so each row is isolated
-        # instead and the bad one gets [] with a WARNING.
+        # Deliberately broad: one row's bad data must never stop the store
+        # from opening for every command, and every failure while READING a
+        # row is treated the same way — the row gets [] and a WARNING. Read
+        # errors are not split out by exception class: listing failure
+        # shapes lost three times (RecursionError, OverflowError, ValueError,
+        # TypeError from different hand-edited columns), and SQLite itself
+        # raises OperationalError for text it can't decode, so even "a
+        # database error means the environment" was wrong. Leaving a row NULL
+        # to retry later is not an option either: a NULL row would be
+        # guessed later from a source list that may have moved since —
+        # exactly what freezing the guess prevents. A real environment
+        # failure still aborts the whole migration, because the UPDATE below
+        # and Store.__init__'s commit sit outside this catch.
         except Exception as exc:  # noqa: BLE001 — see the comment above
             log.warning(
-                "filed_entry_ids backfill: can't read deadline case=%s key=%r "
-                "(%s: %s); recording no filing for it",
-                row["case_id"],
-                row["deadline_key"],
+                "filed_entry_ids backfill: can't read deadline %s (%s: %s); "
+                "recording no filing for it",
+                label,
                 type(exc).__name__,
                 str(exc)[:200],
             )
             eid = None
         cur = store.conn.execute(
             "UPDATE deadlines SET filed_entry_ids=?, filed_for_due_at_utc=? "
-            "WHERE case_id=? AND deadline_key=? AND filed_entry_ids IS NULL",
-            (
-                json.dumps([eid] if eid is not None else []),
-                due_for,
-                row["case_id"],
-                row["deadline_key"],
-            ),
+            "WHERE rowid=? AND filed_entry_ids IS NULL",
+            (json.dumps([eid] if eid is not None else []), due_for, rowid),
         )
         if cur.rowcount == 1:
             if eid is not None:
                 credited += 1
             else:
                 emptied += 1
-    if rows:
+    if rowids:
         log.info(
             "filed_entry_ids backfill: %d deadline row(s) had no value; %d given "
             "the filing the audited heuristics credit, %d set to [], %d already "
             "filled in by another process",
-            len(rows),
+            len(rowids),
             credited,
             emptied,
-            len(rows) - credited - emptied,
+            len(rowids) - credited - emptied,
         )
     return credited

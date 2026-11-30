@@ -156,7 +156,9 @@ summary is marked for regeneration. Cancelling a deadline clears its
 recorded filing. A recorded filing only counts for the due date it was
 recorded for: once an extension moves the deadline to a new day, the old
 filing and its date are no longer used, even if the deadline is later marked
-met without a new filing. A time-only change on the same day keeps it.
+met without a new filing. A time-only change on the same day keeps it. A
+deadline with no due date (one the court set relative to a future event)
+never gets a recorded filing, since there is no date to tie it to.
 
 ## Enabling summaries
 

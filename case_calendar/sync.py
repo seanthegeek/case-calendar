@@ -3348,17 +3348,16 @@ class CaseSyncer:
         elif atype == "MARK_FILED":
             merged["status"] = "met"
             usable_eid = self._verify_filed_entry_id(action, recent_entries or [])
-            has_due = bool(deadline.get("due_at_utc"))
-            filed_eid = usable_eid if _party_filing_flag(action) and has_due else None
-            if usable_eid is None:
-                note = (
-                    " (entry_id missing, malformed, or not among the "
-                    f"{len(recent_entries or [])} recent entries shown)"
-                )
-            elif not has_due:
-                note = " (deadline has no due date)"
-            else:
-                note = ""
+            # The verify pass only sees pending rows WITH a due date
+            # (_verify_pending_deadlines), so unlike the extractor it never
+            # meets a date-less deadline.
+            filed_eid = usable_eid if _party_filing_flag(action) else None
+            note = (
+                " (entry_id missing, malformed, or not among the "
+                f"{len(recent_entries or [])} recent entries shown)"
+                if usable_eid is None
+                else ""
+            )
             _log_mark_filed(
                 action,
                 case.case_id,

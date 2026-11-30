@@ -332,6 +332,23 @@ class Store:
         # can use this connection from worker threads. We serialize callers
         # explicitly — see WebhookServer.process_locked.
         self.conn = sqlite3.connect(self.path, check_same_thread=False)
+        try:
+            self._open()
+        except BaseException:
+            # A failed open — a file that isn't a database (the PRAGMAs
+            # fail), or an error while migrating (for example the one-time
+            # filing backfill's UPDATE) — must not leave the connection open:
+            # roll back the half-done migration so the next open retries it,
+            # always close the connection, and let the error reach the
+            # caller unchanged.
+            try:
+                self.conn.rollback()
+            finally:
+                self.conn.close()
+            raise
+
+    def _open(self) -> None:
+        """Set up the connection and bring the schema up to date."""
         self.conn.row_factory = sqlite3.Row
         # WAL + a small busy_timeout let the polling `sync` process and the
         # long-running `serve` process safely share the same DB file. Without
@@ -347,18 +364,9 @@ class Store:
         # files appear next to the DB; include them in backups.
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA busy_timeout=5000")
-        try:
-            self.conn.executescript(SCHEMA)
-            self._migrate()
-            self.conn.commit()
-        except BaseException:
-            # A failed open (for example a database error inside the one-time
-            # filing backfill) must not leave the connection open: roll back
-            # the half-done migration so the next open retries it, close the
-            # connection, and let the error reach the caller unchanged.
-            self.conn.rollback()
-            self.conn.close()
-            raise
+        self.conn.executescript(SCHEMA)
+        self._migrate()
+        self.conn.commit()
 
     def _migrate(self) -> None:
         """Idempotent ALTER TABLE for columns added after first release."""

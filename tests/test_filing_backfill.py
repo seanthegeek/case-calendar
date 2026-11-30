@@ -446,18 +446,137 @@ def test_backfill_log_counts_only_rows_it_wrote(tmp_path, monkeypatch, caplog):
     )
 
 
-def test_database_error_aborts_the_backfill_so_the_next_open_retries(
+def test_database_error_reading_one_row_gives_that_row_empty_list(
+    tmp_path, monkeypatch, caplog
+):
+    # An OperationalError while reading a row's data is treated like any
+    # other read failure: that row gets [] and a WARNING, the store opens,
+    # and the other rows are credited. Leaving the row NULL to retry would
+    # let a later open guess it from a source list that may have moved.
+    import logging
+
+    path = _old_schema_store(tmp_path, drop_columns=False)
+    real = Store.get_docket_meta
+    calls: list[int] = []
+
+    def locked_once(self, *a, **k):
+        calls.append(1)
+        if len(calls) == 1:
+            raise sqlite3.OperationalError("database is locked")
+        return real(self, *a, **k)
+
+    # govt-response is the first row read; fail its read only.
+    with monkeypatch.context() as m:
+        m.setattr(Store, "get_docket_meta", locked_once)
+        with caplog.at_level(logging.WARNING, logger="case_calendar.filing_backfill"):
+            Store(path).close()
+    values = _values(path)
+    assert values["govt-response"] == ([], None)
+    assert all(v[0] == [] for v in values.values())
+    assert any(
+        "key='govt-response'" in r.message and "OperationalError" in r.message
+        for r in caplog.records
+    )
+
+
+def test_undecodable_text_gives_that_row_empty_list(tmp_path, caplog):
+    # Invalid UTF-8 in a TEXT column makes SQLite raise OperationalError on
+    # fetch ("Could not decode to UTF-8"). Before, that error aborted every
+    # open and left every row NULL; now only that row is affected.
+    import logging
+
+    path = tmp_path / "s.sqlite"
+    s = Store(path)
+    _seed(s)
+    s.upsert_deadline(
+        dict(must(s.get_deadline("c", "govt-response")), deadline_key="govt-bad")
+    )
+    # govt-bad's last source is a different entry whose text can't decode.
+    s.mark_entry(
+        1,
+        9,
+        "2026-01-05T00:00:00+00:00",
+        "fp9",
+        date_filed="2026-01-05",
+        entry_number=9,
+        description="placeholder",
+    )
+    s.conn.execute(
+        "UPDATE deadlines SET source_entry_ids='[1, 9]' WHERE deadline_key='govt-bad'"
+    )
+    s.conn.execute(
+        "UPDATE entries SET description = CAST(x'ff' AS TEXT) WHERE entry_id=9"
+    )
+    s.conn.execute(
+        "UPDATE deadlines SET filed_entry_ids=NULL, filed_for_due_at_utc=NULL"
+    )
+    s.conn.commit()
+    s.close()
+    with caplog.at_level(logging.WARNING, logger="case_calendar.filing_backfill"):
+        Store(path).close()  # must not raise
+    values = _values(path)
+    assert values["govt-bad"] == ([], None)
+    assert values["govt-response"] == ([2], DUE)
+    assert any(
+        "key='govt-bad'" in r.message and "OperationalError" in r.message
+        for r in caplog.records
+    )
+
+
+def test_undecodable_deadline_row_itself_fails_alone(tmp_path, caplog):
+    # Even a deadline row whose own columns can't be fetched is isolated
+    # (the backfill reads each row by rowid inside its own try).
+    import logging
+
+    path = _old_schema_store(tmp_path, drop_columns=False)
+    c = sqlite3.connect(path)
+    c.execute(
+        "UPDATE deadlines SET title = CAST(x'ff' AS TEXT) WHERE deadline_key='govt-reply'"
+    )
+    c.commit()
+    c.close()
+    with caplog.at_level(logging.WARNING, logger="case_calendar.filing_backfill"):
+        Store(path).close()
+    values = _values(path)
+    assert values["govt-reply"] == ([], None)
+    assert values["govt-response"] == ([2], DUE)
+    assert any("rowid=" in r.message for r in caplog.records)
+
+
+def test_failure_writing_results_aborts_the_open_and_the_next_open_retries(
     tmp_path, monkeypatch
 ):
-    # A locked database (or any sqlite3 error) is about the environment, not
-    # a row: it must not be frozen as [] forever.
+    # A failure outside the per-row read — here the UPDATE that writes the
+    # answer — is not a row's bad data: the open fails, its migration rolls
+    # back (rows stay NULL), its connection is closed, and a later open
+    # credits the rows.
+    import case_calendar.filing_backfill as fb
+
     path = _old_schema_store(tmp_path, drop_columns=False)
-
-    def locked(self, *a, **k):
-        raise sqlite3.OperationalError("database is locked")
-
     opened: list[sqlite3.Connection] = []
     real_connect = sqlite3.connect
+
+    class FailingUpdates:
+        def __init__(self, conn):
+            self._conn = conn
+
+        def execute(self, sql, *a):
+            if sql.startswith("UPDATE deadlines SET filed_entry_ids"):
+                raise sqlite3.OperationalError("disk I/O error")
+            return self._conn.execute(sql, *a)
+
+        def __getattr__(self, name):
+            return getattr(self._conn, name)
+
+    real_backfill = fb.backfill_filed_entry_ids
+
+    def backfill_with_failing_writes(store):
+        conn = store.conn
+        store.conn = FailingUpdates(conn)
+        try:
+            return real_backfill(store)
+        finally:
+            store.conn = conn
 
     def recording_connect(*a, **k):
         conn = real_connect(*a, **k)
@@ -465,9 +584,9 @@ def test_database_error_aborts_the_backfill_so_the_next_open_retries(
         return conn
 
     with monkeypatch.context() as m:
-        m.setattr(Store, "get_docket_meta", locked)
+        m.setattr(fb, "backfill_filed_entry_ids", backfill_with_failing_writes)
         m.setattr(sqlite3, "connect", recording_connect)
-        with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+        with pytest.raises(sqlite3.OperationalError, match="disk I/O error"):
             Store(path)
     # The failed open closed its own connection rather than leaking it.
     assert len(opened) == 1
@@ -477,3 +596,32 @@ def test_database_error_aborts_the_backfill_so_the_next_open_retries(
     assert all(v == (None, None) for v in values.values())
     Store(path).close()
     assert _values(path) == EXPECTED
+
+
+def test_a_file_that_is_not_a_database_fails_without_leaking(tmp_path, recwarn):
+    # The PRAGMAs run inside the open's try too, so a garbage file raises
+    # DatabaseError with the connection already closed — no ResourceWarning.
+    import gc
+    import warnings
+
+    path = tmp_path / "garbage.sqlite"
+    path.write_bytes(b"not a database" * 100)
+    opened: list[sqlite3.Connection] = []
+    real_connect = sqlite3.connect
+
+    def recording_connect(*a, **k):
+        conn = real_connect(*a, **k)
+        opened.append(conn)
+        return conn
+
+    warnings.simplefilter("always", ResourceWarning)
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(sqlite3, "connect", recording_connect)
+        with pytest.raises(sqlite3.DatabaseError, match="not a database"):
+            Store(path)
+    assert len(opened) == 1
+    with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+        opened[0].execute("SELECT 1")
+    opened.clear()
+    gc.collect()
+    assert not [w for w in recwarn if issubclass(w.category, ResourceWarning)]

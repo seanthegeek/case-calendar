@@ -9089,7 +9089,7 @@ class TestMarkFiledLogLine:
         }
         mark = {"type": "MARK_FILED", "deadline_key": _KEY, "party_filing": True}
         with caplog.at_level(logging.INFO, logger="case_calendar.sync"):
-            syncer, case = _filing_run(
+            _filing_run(
                 store,
                 monkeypatch,
                 {1: [cond], 2: [mark]},
@@ -9108,20 +9108,6 @@ class TestMarkFiledLogLine:
             "source=extractor — marking met without recording a filing "
             "(deadline has no due date)"
         ]
-        caplog.clear()
-        with caplog.at_level(logging.INFO, logger="case_calendar.sync"):
-            syncer._apply_verify_deadline_action(
-                case,
-                100,
-                "America/New_York",
-                row,
-                {"type": "MARK_FILED", "entry_id": 2, "party_filing": True},
-                recent_entries=[{"entry_id": 2}],
-            )
-        assert must(store.get_deadline("us-v-x", _KEY))["filed_entry_ids"] == []
-        assert self._lines(caplog)[0].endswith(
-            "marking met without recording a filing (deadline has no due date)"
-        )
 
     def test_verify_not_a_filing_still_joins_the_audit_trail(self, store, monkeypatch):
         # Like the extractor's MARK_FILED, the verify pass adds a valid,
