@@ -206,18 +206,35 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+# The largest value an SQLite INTEGER holds; an entry id outside 1..this
+# can't be a real CourtListener id and would raise OverflowError if bound
+# into a query.
+_MAX_SQLITE_INT = 2**63 - 1
+
+
 def _decode_source_entry_ids(value: Optional[str]) -> list[int]:
-    """JSON-decode a ``source_entry_ids`` column with a corruption-tolerant
-    fallback. A manually-edited or partially-written row shouldn't crash
-    every caller that reads it — fall back to an empty list so the row's
-    provenance is lost but the sync continues. Used by ``_row_to_hearing``,
-    ``_row_to_deadline``, and the case-summary getters; previously
-    open-coded identically at six sites across store.py + sync.py.
+    """JSON-decode an entry-id list column (``source_entry_ids``,
+    ``filed_entry_ids``) with a corruption-tolerant fallback. A manually
+    edited or partially written row shouldn't crash every caller that reads
+    it — the store's own migration included, which would otherwise fail on
+    every open. Anything that isn't a JSON list becomes ``[]``, and only
+    items that are positive integers small enough for SQLite are kept
+    (``1e999`` decodes to infinity; ``99999999999999999999`` overflows an
+    SQLite INTEGER; a nested list or a string is not an id). Used by
+    ``_row_to_hearing``, ``_row_to_deadline``, the case-summary getters, and
+    ``is_deadline_filing_entry``.
     """
     try:
-        return json.loads(value or "[]")
+        decoded = json.loads(value or "[]")
     except (json.JSONDecodeError, TypeError, ValueError):
         return []
+    if not isinstance(decoded, list):
+        return []
+    return [
+        i
+        for i in decoded
+        if isinstance(i, int) and not isinstance(i, bool) and 0 < i <= _MAX_SQLITE_INT
+    ]
 
 
 _AUDIT_PARAGRAPH_PREFIXES = ("[verify-pass]", "[dedupe]")
@@ -1634,10 +1651,12 @@ class Store:
         #
         # ``filed_entry_ids`` is [] (no filing recorded) or a list of recorded
         # filings — never NULL once ``_migrate`` has run its one-time
-        # backfill. A new row starts at [] whatever its caller passes. On an
-        # update, ``None`` (a reschedule that builds a fresh dict) keeps the
-        # stored value through COALESCE; callers that copy the stored row
-        # (the title heal, the verify pass) pass it back.
+        # backfill. A new row whose caller passes no list (the field missing
+        # or None) starts at []; a caller's own list is kept — the drift-heal
+        # rename re-inserts a copy of the stored row and must keep its
+        # filings. On an update, ``None`` (a reschedule that builds a fresh
+        # dict) keeps the stored value through COALESCE; callers that copy
+        # the stored row (the title heal, the verify pass) pass it back.
         prior = self.conn.execute(
             "SELECT status, due_at_utc, docket_id, filed_entry_ids FROM deadlines "
             "WHERE case_id=? AND deadline_key=?",
@@ -1750,12 +1769,10 @@ class Store:
     def _row_to_deadline(row: sqlite3.Row) -> dict[str, Any]:
         d = dict(row)
         d["source_entry_ids"] = _decode_source_entry_ids(d.get("source_entry_ids"))
-        # NULL stays None (a row from before the column existed) so readers
-        # can tell it from [] (no filing recorded).
-        raw_filed = d.get("filed_entry_ids")
-        d["filed_entry_ids"] = (
-            None if raw_filed is None else _decode_source_entry_ids(raw_filed)
-        )
+        # Always a list. NULL exists only on rows the migration's one-time
+        # backfill hasn't reached yet (it reads them through this function
+        # and ignores the field), so it reads as [] like "none recorded".
+        d["filed_entry_ids"] = _decode_source_entry_ids(d.get("filed_entry_ids"))
         return d
 
     def is_deadline_filing_entry(

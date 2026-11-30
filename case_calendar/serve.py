@@ -248,6 +248,12 @@ class WebhookHandler(BaseHTTPRequestHandler):
             with self.server.store.tx() as _:
                 pass
 
+        # How the model answered party_filing on this delivery's MARK_FILED
+        # actions — the webhook path's copy of the line sync_case logs (the
+        # receiver never runs sync_case, so this is the only place it's
+        # logged for webhook-delivered entries).
+        self.server.syncer.log_party_filing_counts("webhook delivery")
+
         # Flip past-due 'pending' deadlines to 'passed'. This is the one sweep
         # driven by the wall clock rather than by docket activity, so it has to
         # run here as well as at the end of a poll: on a webhook-driven

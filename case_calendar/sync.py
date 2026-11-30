@@ -1923,13 +1923,16 @@ class CaseSyncer:
         else:
             self.party_filing_counts["false"] += 1
 
-    def _log_party_filing_counts(self, case_id: str) -> None:
+    def log_party_filing_counts(self, scope: str) -> None:
+        """Log the tally since the last call as one INFO line, then reset it.
+        ``sync_case`` calls it at the end of each case (``scope`` "case=…");
+        the webhook receiver calls it once per delivery (it never runs
+        ``sync_case``). Each tally is logged once, by whichever path built it."""
         counts = self.party_filing_counts
         if any(counts.values()):
             log.info(
-                "MARK_FILED party_filing answers for case=%s: %d true, %d false, "
-                "%d missing",
-                case_id,
+                "MARK_FILED party_filing answers for %s: %d true, %d false, %d missing",
+                scope,
                 counts["true"],
                 counts["false"],
                 counts["missing"],
@@ -2491,7 +2494,7 @@ class CaseSyncer:
         # deadline on a quiet docket stuck at 'pending' forever after its
         # date passed.
         stats["auto_passed"] = self._auto_mark_passed_stale(case.case_id)
-        self._log_party_filing_counts(case.case_id)
+        self.log_party_filing_counts(f"case={case.case_id}")
         return stats
 
     def _docket_record_ids(self, docket_id: int) -> list[int]:

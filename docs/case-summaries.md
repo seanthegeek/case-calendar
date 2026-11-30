@@ -141,19 +141,22 @@ deadline's last source entry, but only when all of these hold:
 
 If either party can't be told from the deadline's name or the entry's
 description, that deadline gets no filing: no document and no filing date.
-These rules were checked against every such deadline in the store; they run
-only this once, when the store is upgraded, and the answer is stored. Nothing
-is guessed after that: a deadline marked met without a recorded filing
-simply has none. Because the upgrade writes data, back up the store first.
+These rules were checked against every such deadline in the maintainer's
+own store; other stores get the same rules without that check. They run only
+this once, when the store is upgraded, and the answer is stored. Nothing is
+guessed after that: a deadline marked met without a recorded filing simply
+has none, and one rejected at upgrade (for example because its last docket
+entry had no text yet) stays without a filing even if that entry is filled
+in later. Because the upgrade writes data, back up the store first — any
+command that opens the store does it, including `show`.
 
 When a second filing is recorded on a deadline that is already met, or a
 recorded filing changes later (for example its PDF becomes available), the
 summary is marked for regeneration. Cancelling a deadline clears its
-recorded filing. A recorded filing only counts for the
-due date it was recorded for: once an extension moves the deadline to a new
-day, the old filing and its date are no longer used, even if the deadline is
-later marked met without a new filing. A time-only change on the same day
-keeps it.
+recorded filing. A recorded filing only counts for the due date it was
+recorded for: once an extension moves the deadline to a new day, the old
+filing and its date are no longer used, even if the deadline is later marked
+met without a new filing. A time-only change on the same day keeps it.
 
 ## Enabling summaries
 

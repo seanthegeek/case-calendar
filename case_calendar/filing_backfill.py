@@ -6,9 +6,14 @@ extractor appended when it marked the row filed — and accepts the guess only
 when the heuristics below hold: the entry names a filer the rule can resolve,
 isn't court-issued, is an amicus filing only for an amicus deadline, comes
 from the party the deadline calls on (judged against the docket caption),
-and passes the date check. Every one of the store's 65 met rows was read
-against these rules (agent-docs/DESIGN-DECISIONS.md, the filing-deadlines
-note).
+and passes the date check. Every one of the 65 met rows in the
+maintainer's store was read against these rules (agent-docs/DESIGN-DECISIONS.md,
+the filing-deadlines note); other stores get the same rules unaudited.
+
+The answer is frozen once, at upgrade. A row rejected then — say because its
+source entry was still a stub with no description — stays rejected even if
+the entry is filled in later; it gets a filing only if a later MARK_FILED
+records one.
 
 It runs ONCE, from Store._migrate, and writes its answer into the
 column: the accepted guess plus the due date it met, or []. Nothing
@@ -82,14 +87,11 @@ def _legacy_filing_candidate(deadline: dict[str, Any]) -> Optional[int]:
     created the row, which cannot also be the filing that met it. The caller
     still applies the resolvable-filer, party, and date checks
     (:func:`_names_party_filer`, :func:`_legacy_filer_matches`,
-    :func:`_filing_timing`)."""
+    :func:`deadline_dates.filing_timing`)."""
     sources = deadline.get("source_entry_ids") or []
     if len(sources) < 2:
         return None
-    try:
-        return int(sources[-1])
-    except (TypeError, ValueError):
-        return None
+    return sources[-1]  # an int: Store._row_to_deadline keeps only int ids
 
 
 # --- Who filed it: the party check for rows with nothing recorded ---------
@@ -424,13 +426,11 @@ def guess_filing(store: "Store", deadline: dict[str, Any]) -> Optional[int]:
     group = (store.get_docket_group_ids(number, court) if number and court else []) or [
         d for d in (deadline.get("docket_id"),) if d is not None
     ]
+    # source_entry_ids comes from Store._row_to_deadline: positive integer
+    # ids only, and at least two of them (the candidate check above).
     sources = deadline.get("source_entry_ids") or []
-    lookup = [cand]
-    try:
-        first_id: Optional[int] = int(sources[0])
-        lookup.append(first_id)
-    except (TypeError, ValueError):
-        first_id = None
+    first_id: int = sources[0]
+    lookup = [cand, first_id]
     by_id = {e["id"]: e for e in store.get_entries_with_documents_by_ids(group, lookup)}
     entry = by_id.get(cand)
     if entry is None:
@@ -451,10 +451,18 @@ def backfill_filed_entry_ids(store: "Store") -> int:
 
     A met, non-minor row whose guess is accepted gets [guess] and
     filed_for_due_at_utc = its current due date; every other row gets
-    []. Idempotent: only NULL rows are touched, and none remain after.
-    Writes with a direct UPDATE in the caller's transaction (no stale flag:
-    what the summary reads for the row doesn't change). Returns the number
-    of rows given a filing.
+    [], including a row whose ``source_entry_ids`` was hand-edited into
+    something that isn't a list of ids — one bad row must not stop the
+    migration, which runs on every open and would then fail every command
+    (``store._decode_source_entry_ids`` keeps only ids it can trust). Idempotent: only NULL rows are touched (the
+    UPDATE re-checks, so a row another process already filled in is left
+    alone), and none remain after. Writes with a direct UPDATE in the
+    caller's transaction, with no stale flag. Against a store that ran this
+    branch's earlier builds, the summary reads the same filing it already
+    did; against a store from before the column, credited rows DO change
+    what the summary can say — run ``case-calendar summarize --force`` after
+    upgrading (the CHANGELOG says so). Returns the number of rows given a
+    filing.
     """
     from .store import Store
 
@@ -464,11 +472,14 @@ def backfill_filed_entry_ids(store: "Store") -> int:
     credited = 0
     for row in rows:
         d = Store._row_to_deadline(row)
+        # _row_to_deadline already reduced an unreadable source_entry_ids
+        # to the ids it can trust (store._decode_source_entry_ids), so the
+        # guess can't trip on a hand-edited value.
         eid = guess_filing(store, d)
         filed = [eid] if eid is not None else []
-        store.conn.execute(
+        cur = store.conn.execute(
             "UPDATE deadlines SET filed_entry_ids=?, filed_for_due_at_utc=? "
-            "WHERE case_id=? AND deadline_key=?",
+            "WHERE case_id=? AND deadline_key=? AND filed_entry_ids IS NULL",
             (
                 json.dumps(filed),
                 d.get("due_at_utc") if eid is not None else None,
@@ -476,7 +487,7 @@ def backfill_filed_entry_ids(store: "Store") -> int:
                 d["deadline_key"],
             ),
         )
-        credited += eid is not None
+        credited += eid is not None and cur.rowcount == 1
     if rows:
         log.info(
             "filed_entry_ids backfill: %d deadline row(s) had no value; %d given "

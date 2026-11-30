@@ -7316,12 +7316,6 @@ class TestCourtIssuedAndDueDate:
             == "on_time"
         )
 
-    def test_legacy_candidate_malformed_source(self):
-        assert (
-            filing_backfill._legacy_filing_candidate({"source_entry_ids": [1, "x"]})
-            is None
-        )
-
 
 class TestPartyMatching:
     def test_caption_without_v_cannot_be_split(self):

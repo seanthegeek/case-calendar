@@ -8391,26 +8391,6 @@ class TestFiledEntryIdsThreeStates:
         rows, filings = summary_mod._deadline_filings(store, [d], [100], [])
         assert filings == [] and "filed_on" not in rows[0]
 
-    def test_pre_column_pending_row_met_without_an_id_records_none(
-        self, store, case, monkeypatch
-    ):
-        self._run(
-            store,
-            case,
-            monkeypatch,
-            {1: [self.ADD]},
-            [_entry(1, "ORDER: response due by 6/4/2026", "2026-05-20")],
-        )
-        store.conn.execute("UPDATE deadlines SET filed_entry_ids=NULL")
-        d = must(store.get_deadline("us-v-x", self.KEY))
-        assert d["filed_entry_ids"] is None
-        CaseSyncer(
-            FakeCourtListener(dockets={100: _docket()}), store
-        )._apply_verify_deadline_action(
-            case, 100, "America/New_York", d, {"type": "MARK_FILED"}, recent_entries=[]
-        )
-        assert must(store.get_deadline("us-v-x", self.KEY))["filed_entry_ids"] == []
-
     def test_identical_readd_on_a_met_row_keeps_its_filing(
         self, store, case, monkeypatch
     ):
@@ -8947,7 +8927,7 @@ class TestPartyFilingCounts:
             syncer._count_party_filing(action)
         assert syncer.party_filing_counts == {"true": 1, "false": 2, "missing": 1}
         with caplog.at_level(logging.INFO, logger="case_calendar.sync"):
-            syncer._log_party_filing_counts("us-v-x")
+            syncer.log_party_filing_counts("case=us-v-x")
         assert any(
             "party_filing answers for case=us-v-x: 1 true, 2 false, 1 missing"
             in r.message
@@ -8956,7 +8936,7 @@ class TestPartyFilingCounts:
         assert syncer.party_filing_counts == {"true": 0, "false": 0, "missing": 0}
         caplog.clear()
         with caplog.at_level(logging.INFO, logger="case_calendar.sync"):
-            syncer._log_party_filing_counts("us-v-x")  # nothing to report
+            syncer.log_party_filing_counts("case=us-v-x")  # nothing to report
         assert not caplog.records
 
     def test_both_paths_count(self, store, monkeypatch):

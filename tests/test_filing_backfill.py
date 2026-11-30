@@ -11,6 +11,8 @@ from __future__ import annotations
 import json
 import sqlite3
 
+import pytest
+
 from case_calendar import summary
 from case_calendar.store import Store
 from case_calendar.sync import CaseConfig, CaseSyncer
@@ -215,17 +217,98 @@ def test_backfill_with_no_null_rows_does_nothing(tmp_path):
     s.close()
 
 
-def test_malformed_first_source_still_guesses(tmp_path):
-    # A hand-edited source list whose first id isn't a number: no "deadline
-    # was set" date to compare against, but the guess is still judged.
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "5",  # not a list
+        '{"a": 1, "b": 2}',  # an object
+        "[1, 1e999]",  # json reads 1e999 as infinity
+        "[1, 99999999999999999999]",  # too big for an SQLite INTEGER
+        '["x", 2]',  # a non-number item
+        "[1, [2]]",
+        '"ab"',
+        "null",
+        "not json",
+    ],
+)
+def test_one_malformed_row_cannot_stop_the_store_opening(tmp_path, bad):
+    # The backfill runs inside Store.__init__; an exception there rolled the
+    # migration back and failed every later open — every command stopped.
     path = tmp_path / "s.sqlite"
     s = Store(path)
     _seed(s)
+    s.upsert_deadline(
+        {
+            "case_id": "c",
+            "deadline_key": "govt-bad",
+            "title": "bad",
+            "due_at_utc": DUE,
+            "timezone": "America/New_York",
+            "status": "met",
+            "significance": "major",
+            "docket_id": 1,
+            "source_entry_ids": [1, 2],
+        }
+    )
     s.conn.execute(
-        "UPDATE deadlines SET source_entry_ids='[\"x\", 2]', filed_entry_ids=NULL "
-        "WHERE deadline_key='govt-response'"
+        "UPDATE deadlines SET filed_entry_ids=NULL, filed_for_due_at_utc=NULL"
+    )
+    s.conn.execute(
+        "UPDATE deadlines SET source_entry_ids=? WHERE deadline_key='govt-bad'", (bad,)
     )
     s.conn.commit()
     s.close()
-    Store(path).close()
-    assert _values(path)["govt-response"] == ([2], DUE)
+    s = Store(path)  # must not raise
+    values = _values(path)
+    assert values["govt-bad"] == ([], None)
+    assert values["govt-response"] == ([2], DUE)  # the other rows still get theirs
+    # The read paths cope with the same value.
+    d = must(s.get_deadline("c", "govt-bad"))
+    assert all(isinstance(i, int) and i > 0 for i in d["source_entry_ids"])
+    assert s.is_deadline_filing_entry("c", 2) is True
+    summary._deadline_filings(s, s.get_deadlines("c"), [1], [])
+    s.close()
+
+
+def test_malformed_filed_entry_ids_reads_as_ids_it_can_trust(tmp_path):
+    s = Store(tmp_path / "s.sqlite")
+    _seed(s)
+    s.conn.execute(
+        "UPDATE deadlines SET filed_entry_ids='[2, 1e999, \"x\", -4]', "
+        "filed_for_due_at_utc=due_at_utc WHERE deadline_key='govt-response'"
+    )
+    d = must(s.get_deadline("c", "govt-response"))
+    assert d["filed_entry_ids"] == [2]
+    rows, entries = summary._deadline_filings(s, [d], [1], [])
+    assert [e["id"] for e in entries] == [2]
+    s.close()
+
+
+def test_backfill_skips_a_row_another_process_filled_in(tmp_path, monkeypatch):
+    # Two processes opening the same old store: if the other one records a
+    # filing between this one's SELECT and UPDATE, this one must not
+    # overwrite it.
+    import case_calendar.filing_backfill as fb
+
+    path = _old_schema_store(tmp_path, drop_columns=False)
+    real = fb.guess_filing
+    raced: list[str] = []
+
+    def racing(store, d):
+        if not raced:
+            raced.append(d["deadline_key"])
+            other = sqlite3.connect(path)
+            other.execute(
+                "UPDATE deadlines SET filed_entry_ids='[777]', "
+                "filed_for_due_at_utc=due_at_utc WHERE deadline_key='govt-memo'"
+            )
+            other.commit()
+            other.close()
+        return real(store, d)
+
+    monkeypatch.setattr(fb, "guess_filing", racing)
+    s = Store(path)
+    s.close()
+    values = _values(path)
+    assert values["govt-memo"] == ([777], DUE)
+    assert values["govt-response"] == ([2], DUE)

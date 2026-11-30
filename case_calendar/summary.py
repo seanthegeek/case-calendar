@@ -1487,21 +1487,16 @@ def _deadline_filings(
     wanted: dict[int, list[int]] = {}
     lookup: set[int] = set()
     for d in eligible:
-        ids: list[int] = []
-        if recorded_for_current_due(d):
-            for i in d.get("filed_entry_ids") or []:
-                try:
-                    ids.append(int(i))
-                except (TypeError, ValueError):
-                    continue
+        # Both lists come from Store._row_to_deadline, which keeps only
+        # positive integer ids.
+        ids = (
+            list(d.get("filed_entry_ids") or []) if recorded_for_current_due(d) else []
+        )
         wanted[id(d)] = ids
         lookup.update(ids)
         sources = d.get("source_entry_ids") or []
         if sources:
-            try:
-                lookup.add(int(sources[0]))
-            except (TypeError, ValueError):
-                pass
+            lookup.add(sources[0])
     by_id = {
         e["id"]: e for e in store.get_entries_with_documents_by_ids(group_ids, lookup)
     }

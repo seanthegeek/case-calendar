@@ -13,6 +13,12 @@ See also: [AGENTS.md](AGENTS.md#one-shot-maintenance-scripts-scripts) for the
 maintainer-facing rationale and [docs/development.md](../docs/development.md) for
 how the deployment scripts fit the dev → prod workflow.
 
+**Back up the store before the first run of a version that adds the
+`deadlines.filed_entry_ids` column.** The first time that version opens a
+store — any command, including `show` and every script's dry run — it adds
+the column and writes a one-time value into every deadline row (see the
+CHANGELOG). A dry run does not avoid that write.
+
 ## Maintenance (Python)
 
 ### `reprocess_entries.py`

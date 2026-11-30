@@ -38,12 +38,15 @@ adheres to [Semantic Versioning][semver].
   The answer is stored; nothing is guessed after that. A second filing on a
   met deadline, or a later change to a recorded filing (its PDF becoming
   available), marks the summary for regeneration; cancelling a deadline
-  clears its recorded filing. **Back up the store before upgrading: opening
-  it adds two columns and writes the one-time filing values into every
-  deadline row** (copy the `.sqlite` file together with its `-wal` and
-  `-shm` files, or run `PRAGMA wal_checkpoint(TRUNCATE)` first). Run
-  `case-calendar summarize --force` afterwards to regenerate existing
-  summaries.
+  clears its recorded filing. **Back up the store before upgrading: the
+  first open by this version — any command, including `show` and a
+  script's dry run — adds two columns and writes the one-time filing values
+  into every deadline row** (copy the `.sqlite` file together with its
+  `-wal` and `-shm` files, or run `PRAGMA wal_checkpoint(TRUNCATE)` first).
+  A deadline row whose source entry list was hand-edited into something
+  that isn't a list of ids gets no filing instead of stopping the upgrade.
+  Run `case-calendar summarize --force` afterwards: the filings credited at
+  upgrade change what existing summaries can say.
 - **Two reconcile tests no longer depend on today's date.** The
   `TestReconcilePendingDocuments` tests compared a "last checked" time
   stamped from the real clock with a fixed 2027-01-01 run, so they started
