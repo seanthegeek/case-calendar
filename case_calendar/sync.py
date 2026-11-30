@@ -605,42 +605,44 @@ def _deadline_local_to_utc(
 
 def _local_day(due_at_utc: Optional[str], tz: str) -> Optional[str]:
     """The court-local calendar day (``YYYY-MM-DD``) of a stored UTC due
-    timestamp, or None for a date-less (conditional) deadline."""
+    timestamp, or None for a date-less (conditional) deadline. An
+    unrecognized timezone name falls back to the UTC day."""
     if not due_at_utc:
         return None
-    return (
-        datetime.fromisoformat(due_at_utc).astimezone(ZoneInfo(tz)).date().isoformat()
-    )
+    dt = datetime.fromisoformat(due_at_utc)
+    try:
+        dt = dt.astimezone(ZoneInfo(tz))
+    except (ZoneInfoNotFoundError, ValueError):
+        pass  # fall back to the UTC date when the tz is unrecognized
+    return dt.date().isoformat()
 
 
 def _status_after_readd(
     existing: dict[str, Any],
     new_due_at_utc: Optional[str],
-    entry_id: Any,
 ) -> str:
     """Status a deadline row takes when an ADD / RESCHEDULE action lands on
     an existing row.
 
-    An action that restates the same due day must not undo what the docket
-    already settled: a met row stays met, a passed row stays passed, and a
-    cancelled row stays cancelled when the same entry is re-read. A genuine
-    move to another day (or a new entry reviving a cancelled row) goes back
-    to ``pending``. Days are compared in the row's stored timezone, the
-    same one the new date is converted with.
+    An action that restates the same due date must not undo what the docket
+    already settled: a met row stays met when the court-local due day is
+    unchanged (or both dates are absent), and a passed row stays passed when
+    the due time is exactly the same. Everything else, including a cancelled
+    row, goes back to ``pending``. Days are compared in the row's stored
+    timezone, the same one the new date is converted with.
     """
     status = existing.get("status") or "pending"
     old_due = existing.get("due_at_utc")
     if status == "passed":
         return "passed" if new_due_at_utc == old_due else "pending"
-    if status not in ("met", "cancelled"):
+    if status != "met":
         return "pending"
+    if new_due_at_utc == old_due:
+        return "met"
     tz = existing.get("timezone") or "UTC"
-    same_day = _local_day(old_due, tz) == _local_day(new_due_at_utc, tz)
-    if not same_day:
-        return "pending"
-    if status == "cancelled" and entry_id not in existing.get("source_entry_ids", []):
-        return "pending"
-    return status
+    if _local_day(old_due, tz) == _local_day(new_due_at_utc, tz):
+        return "met"
+    return "pending"
 
 
 def _append_audit_line(
@@ -4026,7 +4028,7 @@ class CaseSyncer:
         # from a new entry, must not flip a settled row back to pending.
         status = "pending"
         if existing is not None:
-            status = _status_after_readd(existing, due_at_utc, eid)
+            status = _status_after_readd(existing, due_at_utc)
             if status != "pending":
                 log.info(
                     "keeping deadline status %r on re-add: case=%s key=%r entry=%s",

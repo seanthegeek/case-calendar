@@ -17,13 +17,16 @@ adheres to [Semantic Versioning][semver].
   changed because a PDF became available, or a clerk edited it), the same
   deadline was re-added and the row went from "met" to "pending"; the
   automatic past-due sweep then marked it "passed". A later order that
-  restates the same due day did the same. A re-added deadline now keeps its
-  status when the court-local due day is unchanged: "met" stays met (a new
-  time on the same day is saved and the row stays met), "passed" stays
-  passed when the due time is exactly the same, and "cancelled" stays
-  cancelled when the same entry is re-read. A move to a different day, or a
-  new entry re-setting a cancelled deadline, returns the row to "pending".
-  Hearings have the same behaviour and are left for a follow-up.
+  restates the same due day did the same. A re-added or rescheduled
+  deadline now keeps its status in two cases: a "met" row stays met when
+  the court-local due day (in the row's stored timezone) is unchanged, or
+  when both the old and new deadline have no date, and a "passed" row stays
+  passed only when the due time is exactly the same. Everything else,
+  including a "cancelled" row, returns to "pending". This does not handle
+  entries read out of filing order: re-reading an older order after a
+  deadline was extended can still move the date back and reopen the row, as
+  it did before. Hearings have the same behaviour and are left for a
+  follow-up.
 
 - **Two reconcile tests no longer depend on today's date.** The
   `TestReconcilePendingDocuments` tests compared a "last checked" time
