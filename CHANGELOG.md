@@ -12,6 +12,24 @@ adheres to [Semantic Versioning][semver].
 
 ### Fixed
 
+- **A met deadline no longer flips back to pending when its entry is read
+  again.** When sync re-read the entry that created a deadline (its text
+  changed because a PDF became available, or a clerk edited it), the same
+  deadline was re-added and the row went from "met" to "pending"; the
+  automatic past-due sweep then marked it "passed". A later order that
+  restates the same due day did the same. A re-added deadline now keeps its
+  status when the court-local due day is unchanged: "met" stays met (a new
+  time on the same day is saved and the row stays met), "passed" stays
+  passed when the due time is exactly the same, and "cancelled" stays
+  cancelled when the same entry is re-read. A move to a different day, or a
+  new entry re-setting a cancelled deadline, returns the row to "pending".
+  Hearings have the same behaviour and are left for a follow-up.
+
+- **Two reconcile tests no longer depend on today's date.** The
+  `TestReconcilePendingDocuments` tests compared a "last checked" time
+  stamped from the real clock with a fixed 2027-01-01 run, so they started
+  failing in mid-November 2026. They now pin the store's clock.
+
 - **A one-word link after "and" now takes the words that follow it.** The
   link-widening backstop never pulls a conjunction into a link, so a
   summary that read "convicted at trial and [sentenced] to 200 months" (the
