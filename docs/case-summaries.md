@@ -99,15 +99,19 @@ summary for anthropic-v-dow (26-1049) said "respondents filed their response
 by November 18, 2026", unlinked, for a response filed *on* November 18.
 
 Now, when the extractor or the end-of-sync check marks a deadline met, it
-records which docket entry was the filing. The summary pipeline then gives
+also says whether the docket entry it points to is itself the filing made to
+meet the deadline, or something about it (an order, a minute entry, a clerk's
+note). Only an entry the model says is the filing is recorded, and it is
+recorded for the deadline's due date at the time. The summary pipeline then gives
 the model, for each met deadline that isn't `minor`:
 
 - **The filing date**, when the filing was docketed on or before the due
   date (in the court's local time). The summary can then say "filed their
   response on November 18, 2026".
 - **The filing itself**, as a linkable document, for the two met deadlines
-  with the newest due dates that have a filing document to add (three
-  documents at most, 12,000 characters each). Its text comes through the
+  with the newest due dates whose filings have a readable document (three
+  documents at most, 12,000 characters each). A filing whose PDF isn't
+  available yet doesn't take one of those places. Its text comes through the
   same chain as every other document: CourtListener's `plain_text` when it
   has one, otherwise we extract the PDF text ourselves (OCR included).
 
@@ -118,18 +122,17 @@ text often carries a date. One filed later than that, or before the deadline
 was set, is ignored. Filings dated before the docket's newest disposition
 don't reach the model as documents.
 
-A filing only counts when its docket text names a party as the filer
-("... by USA", "filed by Anthropic PBC"). Court orders and minute entries
-name no party filer, so an extractor that marks a deadline met on the order
-granting a motion doesn't make that order the filing. An amicus brief only
-meets an amicus deadline.
+For deadlines marked met from now on, the guarantee that a court order or
+minute entry isn't treated as the filing is the model's own judgment when it
+records it — no rule over the docket text second-guesses it.
 
 Deadlines marked met before this was added have no filing recorded. For
 those, the pipeline uses the deadline's last source entry, but only when
 all of these hold:
 
-- it names a party as its filer and isn't court-issued (an order, minute
-  entry, or judgment);
+- its docket text names a filer the rule can read, it isn't court-issued (an
+  order, minute entry, or judgment), and an amicus brief only counts for an
+  amicus deadline;
 - it passes the date check above;
 - whoever filed it is the party the deadline calls on, judged against the
   docket's caption. A "government" deadline needs a filing by the United
@@ -138,14 +141,18 @@ all of these hold:
 
 If either party can't be told from the deadline's name or the entry's
 description, the pipeline adds nothing for that deadline: no document and
-no filing date. Deadlines created since this was added are never guessed
-this way: one marked met without a recorded filing simply has none.
+no filing date. These rules were checked against every such deadline in the
+store; they are used only for these older deadlines. Deadlines created since
+this was added are never guessed this way: one marked met without a recorded
+filing simply has none.
 
 When a second filing is recorded on a deadline that is already met, or a
 recorded filing changes later (for example its PDF becomes available), the
-summary is marked for regeneration. When a met deadline is re-opened to a
-new due date (an extension) or cancelled, its recorded filing is cleared, so
-a later "met" can't reuse the old filing or its date.
+summary is marked for regeneration. A recorded filing only counts for the
+due date it was recorded for: once an extension moves the deadline to a new
+day, the old filing and its date are no longer used, even if the deadline is
+later marked met without a new filing. A time-only change on the same day
+keeps it.
 
 ## Enabling summaries
 

@@ -6156,8 +6156,12 @@ def _met_deadline(store, case_id, key, *, due, tz, docket_id, sources, **over):
         "filed_entry_ids": None,
     }
     row.update(over)
+    # A recorded list is recorded for the row's due date unless the test says
+    # otherwise.
+    if row["filed_entry_ids"] is not None and "filed_for_due_at_utc" not in over:
+        row["filed_for_due_at_utc"] = due
     store.upsert_deadline(row)
-    # Filings must name a party filer, judged against the docket caption;
+    # A GUESSED filing must name a party filer, judged against the caption;
     # give an uncaptioned test docket a criminal caption.
     if docket_id is not None:
         meta = store.get_docket_meta(docket_id) or {}
@@ -6434,39 +6438,16 @@ class TestDeadlineFilings:
             filed_entry_ids=[2],
         )
 
-    def test_recorded_court_order_is_not_a_filing(self, store):
-        # The extractor's own MARK_FILED can land on the minute order that
-        # granted the motion (the us-v-ashtor shape, verbatim head). Its date
-        # must not be given to the model as the date the response was filed.
-        row = self._recorded_row(
-            store,
-            key="response-to-motion-to-appoint-counsel-ashtor",
-            filing_desc="Minute Order for proceedings held before Magistrate "
-            "Judge Eduardo I. Sanchez: granting 16 Defendant's Ore Tenus Motion "
-            "to Appoint Counsel.",
-        )
-        rows, entries = summary._deadline_filings(store, [row], [1], [])
-        assert entries == [] and "filed_on" not in rows[0]
-
-    def test_recorded_amicus_brief_only_meets_an_amicus_deadline(self, store):
+    def test_recorded_amicus_brief_is_trusted_as_recorded(self, store):
+        # Whether an amicus brief met this deadline is the recording model's
+        # call (party_filing); the summary doesn't re-judge it from text.
         brief = (
             "Brief of Amici Curiae Former Senior National Security Government "
             "Officials filed byFormer Senior National Security Government Officials."
         )
-        row = self._recorded_row(store, key="defendants-opposition", filing_desc=brief)
-        assert summary._deadline_filings(store, [row], [1], [])[1] == []
-        amicus = _met_deadline(
-            store,
-            "c",
-            "amicus-briefs",
-            due="2026-01-06T21:00:00+00:00",
-            tz="America/New_York",
-            docket_id=1,
-            sources=[1, 2],
-            filed_entry_ids=[2],
-        )
+        row = self._recorded_row(store, key="amicus-briefs", filing_desc=brief)
         assert [
-            e["id"] for e in summary._deadline_filings(store, [amicus], [1], [])[1]
+            e["id"] for e in summary._deadline_filings(store, [row], [1], [])[1]
         ] == [2]
 
     def test_recorded_filing_needs_no_party_match(self, store):
@@ -6825,7 +6806,7 @@ class TestDeadlineFilings:
             == []
         )
 
-    def test_limits_two_deadlines_three_documents_newest_first(self, store):
+    def test_limits_two_deadlines_three_documents_newest_first(self, store, patch_pdf):
         store.upsert_docket_meta(1, {"docket_number": "x", "court_id": "dcd"})
         _store_entry(store, 1, 1, "ORDER", "2026-01-01")
         rows = []
@@ -6833,7 +6814,15 @@ class TestDeadlineFilings:
         for n, day in enumerate((10, 20, 30)):
             a, b = 10 + 2 * n, 11 + 2 * n
             for eid in (a, b):
-                _store_entry(store, 1, eid, f"BRIEF {eid} by USA", f"2026-01-{day:02d}")
+                _store_entry(
+                    store,
+                    1,
+                    eid,
+                    f"BRIEF {eid} by USA",
+                    f"2026-01-{day:02d}",
+                    docs=[_rd(eid * 100)],
+                )
+                patch_pdf["texts"][eid * 100] = f"BRIEF {eid} BODY"
             rows.append(
                 _met_deadline(
                     store,
@@ -6847,9 +6836,10 @@ class TestDeadlineFilings:
                 )
             )
         out_rows, entries = summary._deadline_filings(store, rows, [1], [])
+        docs = summary._filing_documents(entries, [], allow_ocr=False)
         # Newest row (Jan 30) contributes both filings; the next (Jan 20)
         # only one before the 3-document cap; the oldest none.
-        assert [e["id"] for e in entries] == [14, 15, 12]
+        assert [d["entry_id"] for d in docs] == [14, 15, 12]
         # filed_on still goes on every eligible row.
         assert {r["deadline_key"]: r.get("filed_on") for r in out_rows} == {
             "k10": "2026-01-10",
@@ -6857,12 +6847,19 @@ class TestDeadlineFilings:
             "k30": "2026-01-30",
         }
 
-    def test_only_two_deadlines_contribute(self, store):
+    def _three_single_filing_rows(self, store, readable):
         store.upsert_docket_meta(1, {"docket_number": "x", "court_id": "dcd"})
         _store_entry(store, 1, 1, "ORDER", "2026-01-01")
         rows = []
         for day, eid in ((10, 10), (20, 20), (30, 30)):
-            _store_entry(store, 1, eid, f"BRIEF {eid} by USA", f"2026-01-{day:02d}")
+            _store_entry(
+                store,
+                1,
+                eid,
+                f"BRIEF {eid} by USA",
+                f"2026-01-{day:02d}",
+                docs=[_rd(eid * 100)] if eid in readable else [],
+            )
             rows.append(
                 _met_deadline(
                     store,
@@ -6875,12 +6872,25 @@ class TestDeadlineFilings:
                     filed_entry_ids=[eid],
                 )
             )
-        assert [
-            e["id"] for e in summary._deadline_filings(store, rows, [1], [])[1]
-        ] == [
-            30,
-            20,
-        ]
+        return rows
+
+    def test_only_two_deadlines_contribute(self, store, patch_pdf):
+        rows = self._three_single_filing_rows(store, readable={10, 20, 30})
+        patch_pdf["texts"] = {1000: "TEN", 2000: "TWENTY", 3000: "THIRTY"}
+        _, entries = summary._deadline_filings(store, rows, [1], [])
+        docs = summary._filing_documents(entries, [], allow_ocr=False)
+        assert [d["entry_id"] for d in docs] == [30, 20]
+
+    def test_unreadable_filings_do_not_use_up_the_slots(self, store, patch_pdf):
+        # The two newest met deadlines' filings have no document yet; the
+        # oldest one's is readable and must still reach the model.
+        rows = self._three_single_filing_rows(store, readable={10})
+        patch_pdf["texts"] = {1000: "GOVERNMENT'S RESPONSE BODY"}
+        out_rows, entries = summary._deadline_filings(store, rows, [1], [])
+        docs = summary._filing_documents(entries, [], allow_ocr=False)
+        assert [d["entry_id"] for d in docs] == [10]
+        # Every row still gets its filing date.
+        assert all(r.get("filed_on") for r in out_rows)
 
     def test_filings_on_different_dates_get_no_filed_on(self, store):
         store.upsert_docket_meta(1, {"docket_number": "x", "court_id": "dcd"})
@@ -7060,6 +7070,13 @@ class TestDeadlineFilings:
         )
         assert [d["entry_id"] for d in docs] == [3]
         assert len(docs[0]["text"]) == summary.llm.FILING_CHAR_BUDGET
+        # An entry already in the document set is skipped by id.
+        assert (
+            summary._filing_documents(
+                entries, [{"entry_id": 2}, {"entry_id": 3}], allow_ocr=False
+            )
+            == []
+        )
         assert docs[0]["stored_plain_text_empty"] is False
         assert summary._filing_documents([], [], allow_ocr=False) == []
 
@@ -7388,49 +7405,48 @@ class TestPartyMatching:
         )
 
 
-# Verbatim heads from the store (review round 4) that the old court-issued
-# pattern list missed. None of them names a party as its filer.
-_UNNAMED_FILER_HEADS = [
+# Court entries from the store, full verbatim descriptions (the store copy of
+# 2026-11-29). None names a party as its filer in a form the legacy rule can
+# resolve, so a GUESSED filing (rows that predate the filed_entry_ids column)
+# rejects each one. Recorded rows don't use this rule at all: the recording
+# model's party_filing judgment decides (tests/test_sync_integration.py,
+# TestPartyFilingFlag).
+_COURT_ENTRY_DESCRIPTIONS = [
     (
         "United States v. Martino",
-        "PAPERLESS Minute Order for proceedings held before Magistrate Judge "
-        "Ellen F. D'Angelo: Change of Plea Hearing as to Angelo Martino",
-    ),
+        "PAPERLESS Minute Order for proceedings held before Magistrate Judge Ellen F. D'Angelo: Change of Plea Hearing as to Angelo Martino held on 4/14/2026. The defendant pled guilty to the Sole Count of the Information. Defendant sworn. Plea colloquy. The parties have no objections to a shortened objections period. Sentencing Hearing to be set by separate order. Report and Recommendation to follow. Total time in court: 45 minutes. Attorney Appearance(s): T Haggerty, Linda Julin McNamara. (Digital 11:08:02-11:54:47 / Backup 260414094339) Signed by Magistrate Judge Ellen F. D'Angelo on 4/14/2026. (ar24) (Entered: 04/14/2026)",
+    ),  # entry 461299741
     (
-        "United States v. Doe",
-        "PAPERLESS Minute Entry for proceedings held before Judge Darrin P. "
-        "Gayles: Status Conference",
-    ),
+        "United States v. Emanuel Ashtor",
+        "PAPERLESS Minute Entry for proceedings held before Judge Darrin P. Gayles: Status Conference as to Erick Ntekereze Prince held on 1/7/2026. Defendant's Pro Se Motion to withdraw his attorney granted. AFPD Marisa Taney withdrawn from the case. Attorney Christopher M. DeCoste as CJA appointed order to follow. In Person Status Conference set for February 4, 2026 at 10:30 AM Attorney Appearance(s): Sean Paul Cronin, Marisa Rayna Taney. Court Reporter: Patricia Diaz, 305-523-5178 / Patricia_Diaz@flsd.uscourts.gov. (ra) (Entered: 01/07/2026)",
+    ),  # entry 449641936
     (
         "United States v. Ding",
-        "AMENDED Minute Entry for proceedings held before Judge Vince Chhabria: "
-        "Status Conference as to Linwei Ding held on 7/30/2025.",
-    ),
+        "AMENDED Minute Entry for proceedings held before Judge Vince Chhabria: Status Conference as to Linwei Ding held on 7/30/2025. Pretrial Conference set for 9/23/2025 at 01:00 PM in San Francisco, Courtroom 04, 17th Floor before Judge Vince Chhabria. Parties to file stipulation regarding remaining pretrial dates/deadlines in accordance with the Court's Standing Order. Jury Selection ADVANCED TO 10/10/2025 at 10:00 AM in San Francisco, Courtroom 04, 17th Floor before Judge Vince Chhabria. Jury Trial set for 10/14/2025 - 10/23/2025 at 09:30 AM in San Francisco, Courtroom 04, 17th Floor before Judge Vince Chhabria. Jury Trial set for 10/31/2025 - 11/5/2025 at 09:30 AM in San Francisco, Courtroom 04, 17th Floor before Judge Vince Chhabria. Court anticipates the following days to be dark trial days: 10/24, 10/27 - 10/30*. Parties to be present in courtroom no later than 9:30AM each trial day. Jury will be brought into the courtroom at 10:00AM sharp. Each trial day expected to end between 3:00 - 3:30PM, with the exception of deliberations. Total Time in Court 12 minutes. Court Reporter: Kendra Steppler. Plaintiff Attorney: Casey Boome, Molly Priedeman. Defendant Attorney: Jessica Huang Fuzellier, Grant Fondo, Daryl Woo. Defendant Present: Yes. Defendant in Custody: No. *Clerical error, dark days in the week of 10/27 ends on 10/30. (bxs, COURT STAFF) (Filed on 7/30/2025) (Entered: 07/31/2025)",
+    ),  # entry 438441874
     (
         "United States v. Moucka",
-        "DETENTION ORDER PENDING TRIAL as to Connor Riley Moucka re 19 MOTION "
-        "for Detention by Hon. Michelle L. Peterson.",
-    ),
+        "DETENTION ORDER PENDING TRIAL as to Connor Riley Moucka re 19 MOTION for Detention by Hon. Michelle L. Peterson. (cc: PTS, USMO) (TF) (Entered: 07/03/2025)",
+    ),  # entry 463556072
     (
-        "Anthropic PBC v. United States Department of War",
-        "BRIEFING ORDER filed. No paper copies required",
-    ),
+        "United States v. Sina Gholinejad",
+        "BRIEFING ORDER filed. No paper copies required unless case has been tentatively calendared or copies otherwise ordered. All filings must comply with Appendix Pagination & Brief Citation Guide. [1001906888] Opening brief and appendix due 02/17/2026. Response brief due 03/10/2026. [25-4607] KS [Entered: 01/12/2026 09:23 AM]",
+    ),  # entry 449975524
     (
         "United States v. Salazar",
-        "FINAL ORDER OF FORFEITURE granting 26 Motion for Forfeiture of Property "
-        "as to Jason Salazar (1). Signed by District Judge",
-    ),
+        "FINAL ORDER OF FORFEITURE granting 26 Motion for Forfeiture of Property as to Jason Salazar (1). Signed by District Judge J. Randal Hall on 1/22/2026. (pts) (Entered: 01/22/2026)",
+    ),  # entry 455801474
     (
         "United States v. Zolotarjovs",
-        "CALENDAR ORDER as to Deniss Zolotarjovs: Please be aware that a Status "
-        "Conference is set",
-    ),
+        "CALENDAR ORDER as to Deniss Zolotarjovs: Please be aware that a Status Conference is set for 9/5/2024 at 11:00 AM by Telephone before Judge Michael R. Barrett. Motions due by 9/23/2024. Signed by Judge Michael R. Barrett on 8/26/2024. (kkz) (Entered: 08/26/2024)",
+    ),  # entry 464329000
 ]
 
 
-class TestFilingMustNameAPartyFiler:
-    """Recorded or guessed, a filing counts only when its "by" clause names
-    a party; court orders and minute entries name none."""
+class TestLegacyGuessNeedsANamedPartyFiler:
+    """A GUESSED filing (pre-column rows only) counts only when its "by"
+    clause names a party the legacy rule can resolve. A RECORDED filing is
+    not checked this way: the model that recorded it judged it."""
 
     def _row(self, store, caption, desc, *, recorded):
         store.upsert_docket_meta(
@@ -7449,20 +7465,27 @@ class TestFilingMustNameAPartyFiler:
             filed_entry_ids=[2] if recorded else None,
         )
 
-    @pytest.mark.parametrize("recorded", [True, False])
-    @pytest.mark.parametrize("caption,desc", _UNNAMED_FILER_HEADS)
-    def test_court_entries_are_never_the_filing(self, store, caption, desc, recorded):
-        row = self._row(store, caption, desc, recorded=recorded)
+    @pytest.mark.parametrize("caption,desc", _COURT_ENTRY_DESCRIPTIONS)
+    def test_guess_rejects_court_entries(self, store, caption, desc):
+        row = self._row(store, caption, desc, recorded=False)
         rows, entries = summary._deadline_filings(store, [row], [1], [])
         assert entries == [] and "filed_on" not in rows[0]
 
-    @pytest.mark.parametrize("recorded", [True, False])
-    def test_a_named_party_filing_still_counts(self, store, recorded):
+    @pytest.mark.parametrize("caption,desc", _COURT_ENTRY_DESCRIPTIONS[:2])
+    def test_recorded_entry_is_not_second_guessed(self, store, caption, desc):
+        # Only a party_filing: true MARK_FILED records an entry; the summary
+        # trusts that judgment rather than re-reading the docket text.
+        row = self._row(store, caption, desc, recorded=True)
+        assert [
+            e["id"] for e in summary._deadline_filings(store, [row], [1], [])[1]
+        ] == [2]
+
+    def test_a_named_party_guess_still_counts(self, store):
         row = self._row(
             store,
             "United States v. Wei",
             "RESPONSE in Opposition by USA as to Jinchao Wei re 70 MOTION",
-            recorded=recorded,
+            recorded=False,
         )
         rows, entries = summary._deadline_filings(store, [row], [1], [])
         assert [e["id"] for e in entries] == [2]
@@ -7525,3 +7548,41 @@ class TestShortSurnameParty:
             {"description": _CADC_RESPONSE},
             "Anthropic PBC v. United States Department of War",
         )
+
+
+class TestLegacyAmicusAndPublicDefender:
+    """Two legacy-rule edges (pre-column rows only)."""
+
+    @pytest.mark.parametrize(
+        "head,amicus",
+        [
+            (
+                "Brief of Amici Curiae Former Senior National Security Government "
+                "Officials in Support of Plaintiff's Motion for Summary Judgment filed "
+                "byFormer Senior National Security Government Officials.",
+                True,
+            ),
+            ("BRIEF filed by Amicus Curiae Alan Z. Rozenshtein", True),
+            # A party's answer to an amicus brief is the party's filing.
+            ("RESPONSE by USA to Amici Curiae brief (Smith, J)", False),
+            ("RESPONSE to Amici Curiae Brief by Anthropic PBC", False),
+        ],
+    )
+    def test_amicus_is_read_from_the_title_or_filer_only(self, head, amicus):
+        assert summary._is_amicus_filing({"description": head}) is amicus
+
+    def test_response_to_an_amicus_brief_keeps_its_filer(self):
+        sides = must(summary._caption_sides("United States v. Doe"))
+        assert summary._filer_party(
+            {"description": "RESPONSE by USA to Amici Curiae brief"}, sides
+        ) == ("gov", "A")
+
+    def test_federal_public_defender_is_not_the_government(self):
+        sides = must(summary._caption_sides("United States v. Smithson"))
+        assert summary._filer_party(
+            {
+                "description": "MOTION by John Smithson, Federal Public Defender (Doe, J)"
+            },
+            sides,
+        ) == (None, "B")
+        assert summary._GOV_PARTY_RE.search("Federal Housing Finance Agency")

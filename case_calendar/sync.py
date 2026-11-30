@@ -1816,6 +1816,9 @@ def heal_drifted_deadline_keys(
                         if fid not in merged_filed:
                             merged_filed.append(fid)
                     base_row["filed_entry_ids"] = merged_filed
+                    base_row["filed_for_due_at_utc"] = base_row.get(
+                        "filed_for_due_at_utc"
+                    ) or d.get("filed_for_due_at_utc")
                 if better_title is not None:
                     base_row["title"] = better_title
                 base_row["audit_notes"] = _append_audit_line(
@@ -1832,6 +1835,42 @@ def heal_drifted_deadline_keys(
     if apply and changes:
         store.conn.commit()
     return changes
+
+
+def _party_filing_flag(action: dict[str, Any]) -> bool:
+    """The model's ``party_filing`` judgment on a MARK_FILED action: only a
+    literal JSON ``true`` counts; missing, null, a string, or a number is
+    false."""
+    return action.get("party_filing") is True
+
+
+def _record_filing(
+    store: Store, row: dict[str, Any], eid: int
+) -> tuple[list[int], Optional[str]]:
+    """``(filed_entry_ids, filed_for_due_at_utc)`` after recording ``eid``
+    as a filing that met ``row`` at its CURRENT due date.
+
+    Filings recorded for an earlier due date are dropped (an extension
+    re-opened the deadline; they didn't meet this date). A second filing for
+    the same date appends — the other side's brief under a joint deadline.
+    A met row from before the column existed (NULL) first keeps the filing
+    the summary's fallback already credits it with, so this one doesn't
+    silently replace it.
+    """
+    stored = row.get("filed_entry_ids")
+    if stored is None:
+        filed = (
+            summary_mod.accepted_legacy_filing_ids(store, row)
+            if row.get("status") == "met"
+            else []
+        )
+    elif summary_mod.recorded_for_current_due(row):
+        filed = list(stored)
+    else:
+        filed = []
+    if eid not in filed:
+        filed.append(eid)
+    return filed, row.get("due_at_utc")
 
 
 def _same_logical_slot(
@@ -3291,17 +3330,27 @@ class CaseSyncer:
             filed_eid = self._verify_filed_entry_id(
                 case.case_id, deadline, action, recent_entries or []
             )
+            if filed_eid is not None and not _party_filing_flag(action):
+                log.info(
+                    "verify_deadline MARK_FILED without party_filing=true: "
+                    "case=%s key=%r entry=%s — marking met without recording it",
+                    case.case_id,
+                    deadline.get("deadline_key"),
+                    filed_eid,
+                )
+                filed_eid = None
             if filed_eid is not None:
-                filed = list(deadline.get("filed_entry_ids") or [])
-                if filed_eid not in filed:
-                    filed.append(filed_eid)
+                filed, filed_for = _record_filing(self.store, deadline, filed_eid)
                 merged["filed_entry_ids"] = filed
+                merged["filed_for_due_at_utc"] = filed_for
                 if filed_eid not in sources:
                     sources.append(filed_eid)
             else:
-                # Met, but the filing couldn't be named: record "none" ([]),
-                # never leave NULL — NULL would make the summary treat the row
-                # as one from before the column and guess its last source.
+                # Met, but no filing named: record "none" ([]) rather than
+                # leave NULL — NULL would make the summary treat the row as
+                # one from before the column and guess its last source. An
+                # existing list stays; the summary ignores it if it was
+                # recorded for a different due date.
                 merged["filed_entry_ids"] = list(deadline.get("filed_entry_ids") or [])
         elif atype == "RESCHEDULE_HEARING":
             local_date = action.get("local_date")
@@ -4040,28 +4089,38 @@ class CaseSyncer:
 
         if atype == "MARK_FILED":
             if existing:
-                # Record THIS entry as the filing that met the deadline, so
-                # the summary can read and link it (summary._deadline_filings).
-                # A second MARK_FILED on an already-met row (the other side's
-                # brief under a joint deadline) appends rather than replaces.
-                filed = list(existing.get("filed_entry_ids") or [])
-                if (
-                    existing.get("filed_entry_ids") is None
-                    and existing.get("status") == "met"
-                ):
-                    # A row met before filings were recorded: keep the filing
-                    # the summary's fallback already credits it with, so this
-                    # second filing doesn't silently replace the first.
-                    filed = summary_mod.accepted_legacy_filing_ids(self.store, existing)
-                if eid not in filed:
-                    filed.append(eid)
                 merged = dict(existing)
                 merged.update(
                     status="met",
                     source_entry_ids=prev_sources,
-                    filed_entry_ids=filed,
                     docket_id=sticky_docket_id,
                 )
+                # Record THIS entry as the filing that met the deadline — so
+                # the summary can read and link it — only when the model
+                # judged the entry itself to be that filing (party_filing:
+                # true). Its MARK_FILED has landed on the order granting the
+                # motion; the model reads the whole entry, which no rule over
+                # the docket text can match. Otherwise the row is still met,
+                # with nothing new recorded.
+                if _party_filing_flag(action):
+                    filed, filed_for = _record_filing(self.store, existing, eid)
+                    merged.update(filed_entry_ids=filed, filed_for_due_at_utc=filed_for)
+                else:
+                    log.info(
+                        "MARK_FILED without party_filing=true: case=%s key=%r "
+                        "entry=%s — marking met without recording the filing",
+                        case.case_id,
+                        key,
+                        eid,
+                    )
+                    # A pre-column row that wasn't met yet becomes "none
+                    # recorded" ([]); one already met keeps its NULL, so the
+                    # audited fallback still covers it.
+                    if (
+                        existing.get("filed_entry_ids") is None
+                        and existing.get("status") != "met"
+                    ):
+                        merged["filed_entry_ids"] = []
                 self.store.upsert_deadline(merged)
             else:
                 log.info(

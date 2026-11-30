@@ -17,26 +17,28 @@ adheres to [Semantic Versioning][semver].
   date and no document, so the D.C. Circuit 26-1049 summary said
   "respondents filed their response by November 18, 2026", unlinked, for a
   response filed on November 18. Both ways a deadline gets marked met (the
-  per-entry extractor and the end-of-sync check) now record which docket
-  entry was the filing, in a new `deadlines.filed_entry_ids` column. The
-  summary gets the filing date when the filing came in on time, and, for
-  the two met deadlines with the newest due dates that have a filing
-  document to add, the filing itself as a document it can link (we extract
-  the PDF text ourselves when CourtListener's `plain_text` is empty). The
-  summary can then say "filed their response on November 18, 2026". A
-  filing only counts when its docket text names a party as the filer, so a
-  court order or minute entry the extractor marked a deadline met on is not
-  treated as the filing; an amicus brief only meets an amicus deadline. A
-  late filing reaches the model without its date or its docket text.
-  Deadlines marked met before this change (and only those) use their last
-  source entry instead, but only when it names a party filer, isn't
-  court-issued, passes the date check, and was filed by the party the
-  deadline calls on; otherwise they get nothing. A second filing on a met
+  per-entry extractor and the end-of-sync check) now say whether the docket
+  entry they point to is itself the filing made to meet the deadline, as
+  opposed to an order, minute entry or clerk's note about it, and only an
+  entry the model says is the filing is recorded, in a new
+  `deadlines.filed_entry_ids` column, together with the due date it met
+  (`deadlines.filed_for_due_at_utc`). The summary gets the filing date when
+  the filing came in on time, and, for the two met deadlines with the
+  newest due dates whose filings have a readable document, the filing
+  itself as a document it can link (we extract the PDF text ourselves when
+  CourtListener's `plain_text` is empty). The summary can then say "filed
+  their response on November 18, 2026". A late filing reaches the model
+  without its date or its docket text. A recorded filing stops counting once
+  an extension moves the deadline to a new day. Deadlines marked met before
+  this change (and only those) use their last source entry instead, judged
+  by rules checked against every such deadline in the store: it must name a
+  filer the rules can read, not be court-issued, be an amicus brief only for
+  an amicus deadline, come from the party the deadline calls on, and pass
+  the date check; otherwise they get nothing. A second filing on a met
   deadline, or a later change to a recorded filing (its PDF becoming
-  available), marks the summary for regeneration; a met deadline that is
-  re-opened to a new due date, or cancelled, loses its recorded filing.
-  **Back up the store before upgrading** — opening it adds the column (copy
-  the `.sqlite` file together with its `-wal` and `-shm` files, or run
+  available), marks the summary for regeneration. **Back up the store
+  before upgrading** — opening it adds the two columns (copy the `.sqlite`
+  file together with its `-wal` and `-shm` files, or run
   `PRAGMA wal_checkpoint(TRUNCATE)` first). Run
   `case-calendar summarize --force` afterwards to regenerate existing
   summaries.

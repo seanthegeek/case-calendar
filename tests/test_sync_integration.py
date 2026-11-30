@@ -3122,7 +3122,13 @@ class TestDeadlineExtraction:
                         "local_date": "2026-05-31",
                     }
                 ],
-                2: [{"type": "MARK_FILED", "deadline_key": "reply-mtd"}],
+                2: [
+                    {
+                        "type": "MARK_FILED",
+                        "deadline_key": "reply-mtd",
+                        "party_filing": True,
+                    }
+                ],
             },
         )
         cl = FakeCourtListener(dockets={100: _docket()})
@@ -3237,7 +3243,13 @@ class TestDeadlineExtraction:
         make_llm_stub(
             monkeypatch,
             by_entry={
-                1: [{"type": "MARK_FILED", "deadline_key": "ghost-key"}],
+                1: [
+                    {
+                        "type": "MARK_FILED",
+                        "deadline_key": "ghost-key",
+                        "party_filing": True,
+                    }
+                ],
             },
         )
         cl = FakeCourtListener(dockets={100: _docket()})
@@ -4879,7 +4891,13 @@ class TestApplyDeadlineActionEdgeCases:
         make_llm_stub(
             monkeypatch,
             by_entry={
-                1: [{"type": "MARK_FILED", "deadline_key": "never-seen"}],
+                1: [
+                    {
+                        "type": "MARK_FILED",
+                        "deadline_key": "never-seen",
+                        "party_filing": True,
+                    }
+                ],
             },
         )
         cl = FakeCourtListener(dockets={100: _docket()})
@@ -7891,7 +7909,13 @@ class TestDeadlineFiledEntryIds:
                     }
                 ],
                 **{
-                    eid: [{"type": "MARK_FILED", "deadline_key": "supplemental-briefs"}]
+                    eid: [
+                        {
+                            "type": "MARK_FILED",
+                            "deadline_key": "supplemental-briefs",
+                            "party_filing": True,
+                        }
+                    ]
                     for eid in filings
                 },
             },
@@ -7967,6 +7991,7 @@ class TestDeadlineFiledEntryIds:
                 "reply-mtd": {
                     "type": "MARK_FILED",
                     "entry_id": "55",  # models sometimes quote the number
+                    "party_filing": True,
                     "reason": "eid=55 is the reply",
                 },
             },
@@ -7991,7 +8016,14 @@ class TestDeadlineFiledEntryIds:
         stub_verify(monkeypatch)
         stub_verify_deadline(
             monkeypatch,
-            by_key={"reply-mtd": {"type": "MARK_FILED", "entry_id": 55, "reason": "x"}},
+            by_key={
+                "reply-mtd": {
+                    "type": "MARK_FILED",
+                    "entry_id": 55,
+                    "party_filing": True,
+                    "reason": "x",
+                }
+            },
         )
         cl = FakeCourtListener(dockets={100: _docket()}, entries={100: []})
         CaseSyncer(cl, store).sync_case(case)
@@ -8135,7 +8167,11 @@ class TestDeadlineFilingReviewFixes:
         "title": "Government's response",
         "local_date": "2026-06-04",
     }
-    MARK = {"type": "MARK_FILED", "deadline_key": "govt-response-to-motion"}
+    MARK = {
+        "type": "MARK_FILED",
+        "deadline_key": "govt-response-to-motion",
+        "party_filing": True,
+    }
 
     def _run(self, store, case, monkeypatch, by_entry, entries):
         make_llm_stub(monkeypatch, by_entry=by_entry)
@@ -8146,86 +8182,6 @@ class TestDeadlineFilingReviewFixes:
 
     def _row(self, store):
         return must(store.get_deadline("us-v-x", "govt-response-to-motion"))
-
-    def test_reopening_a_met_deadline_clears_its_filing(self, store, case, monkeypatch):
-        # Met on June 3, then an extension re-opens it to September 1, then
-        # the end-of-sync check marks it met without naming a usable entry.
-        # The June 3 filing must not come back as the date it was met.
-        resched = {
-            "type": "RESCHEDULE_DEADLINE",
-            "deadline_key": "govt-response-to-motion",
-            "local_date": "2026-09-01",
-        }
-        syncer = self._run(
-            store,
-            case,
-            monkeypatch,
-            {1: [self.ADD], 2: [self.MARK], 3: [resched]},
-            [
-                _entry(1, "ORDER: response due by 6/4/2026", "2026-05-20"),
-                _entry(2, "RESPONSE in Opposition by USA", "2026-06-03"),
-                _entry(3, "ORDER: amended response due by 9/1/2026", "2026-08-01"),
-            ],
-        )
-        d = self._row(store)
-        assert d["status"] == "pending"
-        assert d["filed_entry_ids"] == []
-        syncer._apply_verify_deadline_action(
-            case, 100, "America/New_York", d, {"type": "MARK_FILED"}, recent_entries=[]
-        )
-        d = self._row(store)
-        assert d["status"] == "met" and d["filed_entry_ids"] == []
-        rows, filings = summary_mod._deadline_filings(store, [d], [100], [])
-        assert filings == [] and "filed_on" not in rows[0]
-
-    def test_cancelling_a_met_deadline_clears_its_filing(
-        self, store, case, monkeypatch
-    ):
-        cancel = {"type": "CANCEL_DEADLINE", "deadline_key": "govt-response-to-motion"}
-        self._run(
-            store,
-            case,
-            monkeypatch,
-            {1: [self.ADD], 2: [self.MARK], 3: [cancel]},
-            [
-                _entry(1, "ORDER: response due by 6/4/2026", "2026-05-20"),
-                _entry(2, "RESPONSE in Opposition by USA", "2026-06-03"),
-                _entry(3, "ORDER: motion withdrawn, briefing vacated", "2026-06-10"),
-            ],
-        )
-        d = self._row(store)
-        assert d["status"] == "cancelled" and d["filed_entry_ids"] == []
-
-    def test_extractor_mark_filed_on_a_minute_order_gives_no_filed_on(
-        self, store, case, monkeypatch
-    ):
-        # The us-v-ashtor shape end to end: the extractor marks the response
-        # deadline met on the minute order granting the motion. The id is
-        # recorded (an honest record of what the extractor did), but the
-        # summary never treats a court order as the party's filing.
-        self._run(
-            store,
-            case,
-            monkeypatch,
-            {1: [self.ADD], 2: [self.MARK]},
-            [
-                _entry(
-                    1,
-                    "ORAL MOTION to Appoint Counsel. Responses due by 6/4/2026",
-                    "2026-05-20",
-                ),
-                _entry(
-                    2,
-                    "Minute Order for proceedings held before Magistrate Judge X: "
-                    "granting 1 Motion",
-                    "2026-05-21",
-                ),
-            ],
-        )
-        d = self._row(store)
-        assert d["filed_entry_ids"] == [2]
-        rows, filings = summary_mod._deadline_filings(store, [d], [100], [])
-        assert filings == [] and "filed_on" not in rows[0]
 
     def test_second_mark_filed_on_a_legacy_row_keeps_the_first_filing(
         self, store, case, monkeypatch
@@ -8432,7 +8388,7 @@ class TestFiledEntryIdsThreeStates:
         # fingerprint did) re-emits the same ADD_DEADLINE. That has always
         # set the row back to pending (unchanged here); the due date didn't
         # move, so the recorded filing is kept rather than lost for good.
-        mark = {"type": "MARK_FILED", "deadline_key": self.KEY}
+        mark = {"type": "MARK_FILED", "deadline_key": self.KEY, "party_filing": True}
         first = _entry(1, "ORDER: response due by 6/4/2026", "2026-05-20")
         syncer = self._run(
             store,
@@ -8447,3 +8403,434 @@ class TestFiledEntryIdsThreeStates:
         d = must(store.get_deadline("us-v-x", self.KEY))
         assert d["status"] == "pending"  # pre-existing behaviour, not changed
         assert d["filed_entry_ids"] == [2]
+
+
+# The twelve shapes the text-based filer rule got wrong (review round 5),
+# with each docket's caption, the full verbatim store description — except
+# the DETENTION ORDER, a constructed shape — and whether the entry really is a
+# party's filing.
+_PARTY_FILING_SHAPES = [
+    (
+        "In Chambers order (us-v-gallyamov)",
+        "United States v. Virtual Currency",
+        "(In Chambers) Order by Judge Stanley Blumenfeld, Jr.: The government is "
+        "ordered to appear for a status conference at 8 a.m. on July 15, 2025 to "
+        "address the anticipated progress of the case. A status report shall be "
+        "filed by noon on July 11. THERE IS NO PDF DOCUMENT ASSOCIATED WITH THIS "
+        "ENTRY. (lfa) TEXT ONLY ENTRY",
+        False,
+    ),
+    (
+        "memo endorsement (us-v-mcgonigal)",
+        "United States v. MCGONIGAL",
+        "MEMO ENDORSEMENT as to Charles McGonigal on re: 66 LETTER by USA as to "
+        "Charles McGonigal addressed to Judge Jennifer H. Rearden from AUSA Hagan "
+        "Scotten dated September 15, 2023 re: McGonigal Request for Delay. "
+        "ENDORSEMENT: Defendant's deadline",
+        False,
+    ),
+    (
+        "courtroom minutes (us-v-volkov)",
+        "United States v. VOLKOV",
+        "COURTROOM MINUTES for proceedings held before Chief District Judge James "
+        "Russell Sweeney, II: Change of Plea Hearing as to ALEKSEY OLEGOVICH "
+        "VOLKOV (1) held on 11/25/2025. COURT FINDS factual basis for plea and "
+        "plea voluntarily made. COURT ACCEPTS Plea and ADJUDGES Deft GUILTY as "
+        "charged. Plea entered by ALEKSEY OLEGOVICH VOLKOV",
+        False,
+    ),
+    (
+        "clerk plea entry (us-v-akhter)",
+        "United States v. Akhter",
+        "Plea entered by Muneeb Akhter (1) and Accepted; Guilty Counts "
+        "2s,3s,9s,10s. Sentencing set for 8/12/2026 at 10:00 AM in Alexandria "
+        "Courtroom 1000 before District Judge Rossie D. Alston Jr. (tarm)",
+        False,
+    ),
+    (
+        "clerk QC notice (us-v-vong)",
+        "United States v. Vong",
+        "QC NOTICE: 14 Motion for Speedy Trial filed by USA was filed "
+        "incorrectly. **The motion has not been signed by counsel. Please refile "
+        "with counsel's signature. It has been noted as FILED IN ERROR, and the "
+        "document link has been disabled. (kk5s, Deputy Clerk)",
+        False,
+    ),
+    (
+        "detention order quoting a motion (constructed)",
+        "United States v. Moucka",
+        "DETENTION ORDER PENDING TRIAL as to Connor Riley Moucka re 19 MOTION for "
+        "Detention by USA. Signed by Hon. Michelle L. Peterson.",
+        False,
+    ),
+    (
+        "defendant with a 3-letter surname (us-v-wei)",
+        "United States v. Wei",
+        "SENTENCING MEMORANDUM Redacted Version by Jinchao Wei (Bertola, Michael) "
+        "(Entered: 01/09/2026)",
+        True,
+    ),
+    (
+        "co-defendant not in the caption (us-v-ashtor)",
+        "United States v. Emanuel Ashtor",
+        "SENTENCING MEMORANDUM by Erick Ntekereze Prince (DeCoste, Christopher) "
+        "(Entered: 05/04/2026)",
+        True,
+    ),
+    (
+        "co-defendant not in the caption (garciaguirre-v-samsung)",
+        "Garciaguirre v. Samsung Electronics Co., Ltd.",
+        "Corporate Disclosure Statement by SK Hynix America Inc. identifying "
+        "Other Affiliate SK hynix Inc. for SK Hynix America Inc.. (Nyong'o, "
+        "Heather) (Filed on 7/10/2026) (Entered: 07/10/2026)",
+        True,
+    ),
+    (
+        "joint filing naming both sides (us-v-english)",
+        "United States v. English",
+        "JOINT MOTION to Continue Proceedings by USA, Tommy Shad English as to "
+        "Tommy Shad English. (djs) [1:26-mj-00315-JEM] (Entered: 04/21/2026)",
+        True,
+    ),
+    (
+        "joint filing naming both sides (anthropic-v-dow 26-1049)",
+        "Anthropic PBC v. United States Department of War",
+        "JOINT UNOPPOSED MOTION [2174576] to extend time to file brief to "
+        "06/04/2026 filed by Peter B. Hegseth, United States Department of War "
+        "and Anthropic PBC [Service Date: 05/21/2026 ]",
+        True,
+    ),
+    (
+        "government spelled out, short-surname docket (us-v-wei)",
+        "United States v. Wei",
+        "RESPONSE in Opposition by United States of America as to Jinchao Wei re "
+        "70 MOTION to Continue Jury Trial",
+        True,
+    ),
+]
+
+_KEY = "govt-response-to-motion"
+_ADD = {
+    "type": "ADD_DEADLINE",
+    "deadline_key": _KEY,
+    "title": "Government's response",
+    "local_date": "2026-06-04",
+}
+
+
+def _filing_run(store, monkeypatch, by_entry, entries):
+    case = CaseConfig(
+        case_id="us-v-x", name="United States v. X", dockets=[100], calendar="cyber"
+    )
+    make_llm_stub(monkeypatch, by_entry=by_entry)
+    syncer = CaseSyncer(FakeCourtListener(dockets={100: _docket()}), store)
+    for e in entries:
+        syncer.process_entry(case, 100, e)
+    return syncer, case
+
+
+class TestPartyFilingFlag:
+    """The model that records a MARK_FILED judges whether the cited entry is
+    itself the filing (``party_filing``); only a literal ``true`` records it.
+    No rule over the docket text decides for recorded rows."""
+
+    @pytest.mark.parametrize(
+        "label,caption,desc,is_filing",
+        _PARTY_FILING_SHAPES,
+        ids=[s[0] for s in _PARTY_FILING_SHAPES],
+    )
+    def test_extractor_outcome_follows_the_models_flag(
+        self, store, monkeypatch, label, caption, desc, is_filing
+    ):
+        mark = {"type": "MARK_FILED", "deadline_key": _KEY, "party_filing": is_filing}
+        _filing_run(
+            store,
+            monkeypatch,
+            {1: [_ADD], 2: [mark]},
+            [
+                _entry(1, "ORDER: response due by 6/4/2026", "2026-05-20"),
+                _entry(2, desc, "2026-06-03"),
+            ],
+        )
+        store.upsert_docket_meta(
+            100,
+            {
+                "docket_number": "1:25-cr-00001-X",
+                "court_id": "mad",
+                "case_name": caption,
+            },
+        )
+        d = must(store.get_deadline("us-v-x", _KEY))
+        assert d["status"] == "met"
+        assert 2 in d["source_entry_ids"]  # the audit trail keeps it either way
+        rows, filings = summary_mod._deadline_filings(store, [d], [100], [])
+        if is_filing:
+            assert d["filed_entry_ids"] == [2]
+            assert [f["id"] for f in filings] == [2]
+            assert rows[0]["filed_on"] == "2026-06-03"
+        else:
+            assert d["filed_entry_ids"] == []
+            assert filings == [] and "filed_on" not in rows[0]
+
+    @pytest.mark.parametrize(
+        "flag", ["missing", None, "true", 1, "yes", False], ids=str
+    )
+    def test_missing_or_malformed_flag_counts_as_false(self, store, monkeypatch, flag):
+        mark: dict = {"type": "MARK_FILED", "deadline_key": _KEY}
+        if flag != "missing":
+            mark["party_filing"] = flag
+        _filing_run(
+            store,
+            monkeypatch,
+            {1: [_ADD], 2: [mark]},
+            [
+                _entry(1, "ORDER: response due by 6/4/2026", "2026-05-20"),
+                _entry(2, "RESPONSE in Opposition by USA", "2026-06-03"),
+            ],
+        )
+        d = must(store.get_deadline("us-v-x", _KEY))
+        assert d["status"] == "met" and d["filed_entry_ids"] == []
+
+    def test_not_a_filing_keeps_earlier_recorded_filings(self, store, monkeypatch):
+        mark = {"type": "MARK_FILED", "deadline_key": _KEY, "party_filing": True}
+        order = {"type": "MARK_FILED", "deadline_key": _KEY, "party_filing": False}
+        _filing_run(
+            store,
+            monkeypatch,
+            {1: [_ADD], 2: [mark], 3: [order]},
+            [
+                _entry(1, "ORDER: response due by 6/4/2026", "2026-05-20"),
+                _entry(2, "RESPONSE in Opposition by USA", "2026-06-03"),
+                _entry(
+                    3, "ORDER acknowledging the government's response", "2026-06-04"
+                ),
+            ],
+        )
+        assert must(store.get_deadline("us-v-x", _KEY))["filed_entry_ids"] == [2]
+
+    def _verify(self, store, monkeypatch, action):
+        syncer, case = _filing_run(
+            store,
+            monkeypatch,
+            {1: [_ADD]},
+            [
+                _entry(1, "ORDER: response due by 6/4/2026", "2026-05-20"),
+                _entry(2, "RESPONSE in Opposition by USA", "2026-06-03"),
+            ],
+        )
+        d = must(store.get_deadline("us-v-x", _KEY))
+        syncer._apply_verify_deadline_action(
+            case,
+            100,
+            "America/New_York",
+            d,
+            action,
+            recent_entries=[{"entry_id": 2}],
+        )
+        return must(store.get_deadline("us-v-x", _KEY))
+
+    @pytest.mark.parametrize(
+        "flag,recorded",
+        [(True, [2]), (False, []), ("missing", []), ("true", []), (1, [])],
+        ids=str,
+    )
+    def test_verify_records_only_on_party_filing_true(
+        self, store, monkeypatch, flag, recorded
+    ):
+        action: dict = {"type": "MARK_FILED", "entry_id": 2}
+        if flag != "missing":
+            action["party_filing"] = flag
+        d = self._verify(store, monkeypatch, action)
+        assert d["status"] == "met"
+        assert d["filed_entry_ids"] == recorded
+
+
+class TestFilingTiedToDueDate:
+    """A recorded filing counts only for the due date it was recorded for
+    (``filed_for_due_at_utc``, compared by court-local day)."""
+
+    BASE = {
+        "case_id": "c",
+        "deadline_key": "govt-response",
+        "title": "Government response",
+        "due_at_utc": "2026-01-06T21:00:00+00:00",
+        "timezone": "America/New_York",
+        "notes": None,
+        "significance": "major",
+        "deadline_type": "response",
+        "docket_id": 1,
+    }
+
+    def _seed(self, store):
+        store.upsert_docket_meta(
+            1,
+            {
+                "docket_number": "x",
+                "court_id": "dcd",
+                "case_name": "United States v. Smith",
+            },
+        )
+        for eid, text, date in (
+            (1, "ORDER setting a deadline", "2026-01-01"),
+            (2, "RESPONSE in Opposition by USA as to John Smith", "2026-01-05"),
+            (3, "ORDER: supplemental response by 3/2/2026", "2026-02-01"),
+        ):
+            store.mark_entry(
+                1,
+                eid,
+                f"{date}T00:00:00+00:00",
+                f"fp{eid}",
+                date_filed=date,
+                entry_number=eid,
+                description=text,
+            )
+        store.upsert_deadline(
+            {**self.BASE, "status": "pending", "source_entry_ids": [1]}
+        )
+        row = must(store.get_deadline("c", "govt-response"))
+        store.upsert_deadline(
+            {
+                **row,
+                "status": "met",
+                "source_entry_ids": [1, 2],
+                "filed_entry_ids": [2],
+                "filed_for_due_at_utc": row["due_at_utc"],
+            }
+        )
+
+    def _summary(self, store):
+        d = must(store.get_deadline("c", "govt-response"))
+        return summary_mod._deadline_filings(store, [d], [1], [])
+
+    def _verify_met_without_id(self, store):
+        row = must(store.get_deadline("c", "govt-response"))
+        syncer = CaseSyncer(FakeCourtListener(dockets={1: _docket()}), store)
+        case = CaseConfig(case_id="c", name="X", dockets=[1], calendar="x")
+        syncer._apply_verify_deadline_action(
+            case, 1, "America/New_York", row, {"type": "MARK_FILED"}, recent_entries=[]
+        )
+
+    def test_readd_then_extension_then_met_without_id_drops_the_old_filing(self, store):
+        # The review-round-5 sequence: met -> identical re-add (pending, the
+        # list kept) -> an extension (still pending) -> met by the verify
+        # pass with no usable id. The old filing met the OLD date.
+        self._seed(store)
+        store.upsert_deadline(
+            {**self.BASE, "status": "pending", "source_entry_ids": [1, 2]}
+        )
+        store.upsert_deadline(
+            {
+                **self.BASE,
+                "due_at_utc": "2026-03-03T05:00:00+00:00",
+                "status": "pending",
+                "source_entry_ids": [1, 2, 3],
+            }
+        )
+        self._verify_met_without_id(store)
+        d = must(store.get_deadline("c", "govt-response"))
+        assert d["status"] == "met" and d["filed_entry_ids"] == [2]
+        rows, entries = self._summary(store)
+        assert entries == [] and "filed_on" not in rows[0]
+
+    def test_reschedule_to_the_same_date_keeps_the_filing(self, store):
+        self._seed(store)
+        store.upsert_deadline(
+            {**self.BASE, "status": "pending", "source_entry_ids": [1, 2]}
+        )
+        self._verify_met_without_id(store)
+        rows, entries = self._summary(store)
+        assert [e["id"] for e in entries] == [2] and rows[0]["filed_on"] == "2026-01-05"
+
+    def test_time_only_change_keeps_the_filing(self, store):
+        # 4:00 PM -> 5:00 PM on the same court-local day.
+        self._seed(store)
+        store.upsert_deadline(
+            {
+                **self.BASE,
+                "due_at_utc": "2026-01-06T22:00:00+00:00",
+                "status": "met",
+                "source_entry_ids": [1, 2],
+            }
+        )
+        rows, entries = self._summary(store)
+        assert [e["id"] for e in entries] == [2] and rows[0]["filed_on"] == "2026-01-05"
+
+    def test_new_filing_after_an_extension_replaces_the_stale_one(self, store):
+        self._seed(store)
+        store.upsert_deadline(
+            {
+                **self.BASE,
+                "due_at_utc": "2026-03-03T05:00:00+00:00",
+                "status": "pending",
+                "source_entry_ids": [1, 2, 3],
+            }
+        )
+        store.mark_entry(
+            1,
+            4,
+            "2026-03-01T00:00:00+00:00",
+            "fp4",
+            date_filed="2026-03-01",
+            entry_number=4,
+            description="SUPPLEMENTAL RESPONSE by USA",
+        )
+        row = must(store.get_deadline("c", "govt-response"))
+        syncer = CaseSyncer(FakeCourtListener(dockets={1: _docket()}), store)
+        case = CaseConfig(case_id="c", name="X", dockets=[1], calendar="x")
+        syncer._apply_verify_deadline_action(
+            case,
+            1,
+            "America/New_York",
+            row,
+            {"type": "MARK_FILED", "entry_id": 4, "party_filing": True},
+            recent_entries=[{"entry_id": 4}],
+        )
+        d = must(store.get_deadline("c", "govt-response"))
+        assert d["filed_entry_ids"] == [4]
+        assert d["filed_for_due_at_utc"] == "2026-03-03T05:00:00+00:00"
+        rows, entries = self._summary(store)
+        assert [e["id"] for e in entries] == [4] and rows[0]["filed_on"] == "2026-03-01"
+
+    def test_list_recorded_without_a_due_date_is_not_used(self, store):
+        self._seed(store)
+        store.conn.execute("UPDATE deadlines SET filed_for_due_at_utc=NULL")
+        rows, entries = self._summary(store)
+        assert entries == [] and "filed_on" not in rows[0]
+
+
+class TestNotAFilingOnPreColumnRows:
+    """An extractor MARK_FILED the model says is not the filing, on a row
+    that predates the column."""
+
+    def _seed(self, store, monkeypatch, status):
+        _filing_run(
+            store,
+            monkeypatch,
+            {1: [_ADD]},
+            [_entry(1, "ORDER: response due by 6/4/2026", "2026-05-20")],
+        )
+        store.conn.execute(
+            "UPDATE deadlines SET filed_entry_ids=NULL, status=?, source_entry_ids=?",
+            (status, json.dumps([1, 2]) if status == "met" else json.dumps([1])),
+        )
+
+    def _mark_not_a_filing(self, store, monkeypatch):
+        order = {"type": "MARK_FILED", "deadline_key": _KEY, "party_filing": False}
+        _filing_run(
+            store,
+            monkeypatch,
+            {3: [order]},
+            [_entry(3, "RESPONSE in Opposition by USA", "2026-06-04")],
+        )
+        return must(store.get_deadline("us-v-x", _KEY))
+
+    def test_pending_pre_column_row_becomes_none_recorded(self, store, monkeypatch):
+        self._seed(store, monkeypatch, "pending")
+        d = self._mark_not_a_filing(store, monkeypatch)
+        assert d["status"] == "met" and d["filed_entry_ids"] == []
+
+    def test_met_pre_column_row_keeps_its_null(self, store, monkeypatch):
+        # Still covered by the audited fallback.
+        self._seed(store, monkeypatch, "met")
+        d = self._mark_not_a_filing(store, monkeypatch)
+        assert d["status"] == "met" and d["filed_entry_ids"] is None

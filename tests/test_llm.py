@@ -4326,11 +4326,21 @@ class TestVerifyPromptConsolidation:
         assert "DEADLINE-ONLY action (DO NOT emit for hearing candidates)" in p
         assert '"type": "MARK_FILED"' in p
 
+    def test_mark_filed_asks_whether_the_entry_is_the_filing(self):
+        # The recording model judges whether the cited entry is itself the
+        # filing; sync records it only on party_filing: true.
+        p = llm.VERIFY_SYSTEM_PROMPT
+        assert '"party_filing": true|false' in p
+        assert "``party_filing`` is required" in p
+        assert "order, minute" in p and "endorsement about the filing" in p
+
     def test_mark_filed_asks_for_the_filing_entry_id(self):
         # The verify pass names the entry that IS the filing, so sync can
         # record it in deadlines.filed_entry_ids for the summary to link.
         p = llm.VERIFY_SYSTEM_PROMPT
-        assert '{"type": "MARK_FILED", "entry_id": <eid>, "reason": "..."}' in p
+        assert (
+            '{"type": "MARK_FILED", "entry_id": <eid>, "party_filing": true|false,' in p
+        )
         assert "never an id you were not" in p
 
     def test_delete_hallucination_rule_requires_source_entry_in_context(self):
@@ -4426,3 +4436,30 @@ class TestDedupeHearingUserMessage:
         assert self._message(self._cluster("scheduled", "held")) != self._message(
             self._cluster("held", "scheduled")
         )
+
+
+class TestExtractorPartyFiling:
+    """The extractor's MARK_FILED carries the model's party_filing judgment,
+    in both the prompt and the structured-output schema."""
+
+    def test_prompt_asks_for_party_filing(self):
+        import re
+
+        p = re.sub(r"\s+", " ", llm.SYSTEM_PROMPT)
+        assert "ALWAYS set `party_filing`: true only when THIS entry is itself" in p
+        assert "endorsement about the filing" in p
+        assert '"party_filing": true | false, // MARK_FILED only (required there)' in p
+
+    def test_schema_declares_party_filing_as_nullable_boolean(self):
+        props = llm.ACTIONS_SCHEMA["properties"]["actions"]["items"]["properties"]
+        assert props["party_filing"] == {"type": ["boolean", "null"]}
+        # Still only the discriminator is required (minimal-required schema).
+        assert llm.ACTIONS_SCHEMA["properties"]["actions"]["items"]["required"] == [
+            "type"
+        ]
+
+    def test_filings_paragraph_has_no_mid_sentence_break(self):
+        assert (
+            "due date instead. Whether a met deadline is worth mentioning at all still\n"
+            "follows DETAIL PRIORITY above."
+        ) in llm.SUMMARY_SYSTEM_PROMPT

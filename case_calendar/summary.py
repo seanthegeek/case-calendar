@@ -1522,7 +1522,7 @@ def _legacy_filing_candidate(deadline: dict[str, Any]) -> Optional[int]:
     extractor appended when it marked the row filed. Only a row with at
     least two source entries qualifies — a lone source is the entry that
     created the row, which cannot also be the filing that met it. The caller
-    still applies the named-filer, party, and date checks
+    still applies the resolvable-filer, party, and date checks
     (:func:`_names_party_filer`, :func:`_legacy_filer_matches`,
     :func:`_filing_timing`)."""
     sources = deadline.get("source_entry_ids") or []
@@ -1582,7 +1582,7 @@ _ROLE_SIDE = {"plaintiff": "A", "petitioner": "A", "defendant": "B", "respondent
 # the President").
 _GOV_PARTY_RE = re.compile(
     r"\bUnited\s+States\b|\bU\.\s?S\.|\bUSA\b|\bGovernment\b|\bDepartment\s+of\b"
-    r"|\bFederal\b|\bExecutive\s+Office\b",
+    r"|\bFederal\b(?!\s+(?:Public|Community)\s+Defenders?\b)|\bExecutive\s+Office\b",
     re.IGNORECASE,
 )
 # Caption words too generic to tell the two sides apart.
@@ -1698,7 +1698,7 @@ def _filer_party(
     description names no filer or the name fits neither caption side."""
     head = (entry.get("description") or "").strip()
     head = _ENTRY_HEAD_CLUTTER_RE.sub("", head)
-    if _AMICUS_RE.search(head[:200]):
+    if _names_amicus_as_filer(head):
         return "amicus", None
     # The EARLIEST "by": in "RESPONSE by Linwei Ding 449 Sentencing
     # Memorandum filed by USA" the filer is Linwei Ding; the later "filed by
@@ -1742,10 +1742,12 @@ def _filer_party(
 
 
 def _names_party_filer(entry: dict[str, Any], caption: Optional[str]) -> bool:
-    """True when the entry's "by" / "filed by" clause names a party —
-    something :func:`_filer_party` resolves to a role or a caption side. A
-    court order, minute entry, or clerk receipt names none, so this is the
-    positive test that keeps them from counting as a party's filing."""
+    """True when the entry's "by" / "filed by" clause names a filer that
+    :func:`_filer_party` resolves to a role or a caption side. Part of the
+    audited heuristic for GUESSED filings on rows that predate the
+    ``filed_entry_ids`` column only — it is not a general test of who filed
+    an entry (court entries can mention a party "by" clause, and real party
+    filings can name a filer it can't resolve)."""
     sides = _caption_sides(caption)
     if sides is None:
         return False
@@ -1755,7 +1757,32 @@ def _names_party_filer(entry: dict[str, Any], caption: Optional[str]) -> bool:
 
 def _is_amicus_filing(entry: dict[str, Any]) -> bool:
     head = _ENTRY_HEAD_CLUTTER_RE.sub("", (entry.get("description") or "").strip())
-    return bool(_AMICUS_RE.search(head[:200]))
+    return _names_amicus_as_filer(head)
+
+
+# Where an entry's own document title ends: what it responds to, supports,
+# or who filed it. "Brief of Amici Curiae ... in Support of Plaintiff's
+# Motion" is an amicus brief; "RESPONSE ... to Amici Curiae brief" is not.
+_DOC_TITLE_END_RE = re.compile(
+    r"\s(?:to|re|in\s+support|in\s+opposition|filed|by)\b|\bfiled\s*by", re.IGNORECASE
+)
+
+
+def _names_amicus_as_filer(head: str) -> bool:
+    """True when the entry's own document title, or its filer, is an amicus
+    — not when it merely answers or mentions an amicus brief."""
+    end = _DOC_TITLE_END_RE.search(head)
+    title = head[: end.start()] if end else head
+    if _AMICUS_RE.search(title):
+        return True
+    found_by = [m for m in (_FILED_BY_RE.search(head), _BY_RE.search(head)) if m]
+    if not found_by:
+        return False
+    m = min(found_by, key=lambda x: x.start())
+    filer = head[m.end() :]
+    filer = re.split(r"\s+to\s", filer, maxsplit=1)[0]
+    stop = _FILER_END_RE.search(filer)
+    return bool(_AMICUS_RE.search(filer[: stop.start()] if stop else filer))
 
 
 def _is_amicus_deadline(deadline: dict[str, Any]) -> bool:
@@ -1821,6 +1848,23 @@ def _legacy_filer_matches(
     return want_side is not None and want_side == got_side
 
 
+def recorded_for_current_due(deadline: dict[str, Any]) -> bool:
+    """True when the row's recorded filings were recorded for its CURRENT due
+    date (``filed_for_due_at_utc`` on the same court-local day as
+    ``due_at_utc``). An extension moves the due date, and the filing that met
+    the old date didn't meet the new one, so it is no longer used. Compared
+    by court-local day, so a time-only change (adding "by 5:00 PM" to a
+    date-only deadline) keeps the filing. A list recorded with no date
+    (written before the date was stored) is not current."""
+    recorded_for = deadline.get("filed_for_due_at_utc")
+    if not recorded_for:
+        return False
+    current = _due_local_date(deadline)
+    return current is not None and current == _due_local_date(
+        dict(deadline, due_at_utc=recorded_for)
+    )
+
+
 def _deadline_filings(
     store: Store,
     deadlines: list[dict[str, Any]],
@@ -1829,7 +1873,7 @@ def _deadline_filings(
     *,
     exclude_entry_ids: Iterable[Any] = (),
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Choose the filings that met this docket's deadlines.
+    """Find the filings that met this docket's deadlines.
 
     Returns ``(deadline_rows, filing_entries)``:
 
@@ -1839,27 +1883,37 @@ def _deadline_filings(
       when it is not ``minor`` and its filing passes the date check. Rows
       with filings on different dates get no ``filed_on``, so the prompt's
       "filed ... by <due date>" phrasing applies.
-    - ``filing_entries`` — stored entries (CourtListener-shaped, with
-      ``recap_documents``) to fetch text for, newest due date first, each
-      carrying ``_deadline_keys`` (the rows it met), ``_deadline_titles``,
-      and ``_show_date`` (False for a late filing, whose date is withheld).
-      At most ``_FILING_MAX_DEADLINES`` rows contribute and at most
-      ``_FILING_MAX_DOCUMENTS`` entries are returned; only filings dated on
-      or after the newest of ``dispositions`` qualify (after a ruling, the
-      briefing that led to it is old news), and ids in
-      ``exclude_entry_ids`` (already a primary or disposition document) are
-      skipped.
+    - ``filing_entries`` — every candidate filing's stored entry
+      (CourtListener-shaped, with ``recap_documents``), newest due date
+      first, each carrying ``_deadline_keys`` (the rows it met),
+      ``_deadline_titles``, and ``_show_date`` (False for a late filing,
+      whose date is withheld). Only filings dated on or after the newest of
+      ``dispositions`` are offered (after a ruling, the briefing that led to
+      it is old news), and ids in ``exclude_entry_ids`` (already a primary
+      or disposition document) are skipped. The per-summary limits are
+      applied by :func:`_filing_documents`, which counts only filings that
+      yield readable text.
 
-    Which entry met a row: the recorded ``filed_entry_ids`` (a list; ``[]``
-    means none was recorded and nothing is guessed), else — only for a row
-    that predates the column (NULL) — :func:`_legacy_filing_candidate`.
-    Every filing, recorded or guessed, must name a party as its filer
-    (:func:`_names_party_filer`, which court orders and minute entries
-    fail), must not be court-issued (:func:`_is_court_issued`), and if it is
-    an amicus brief must meet an amicus deadline. A guessed filing must also
-    come from the party the deadline calls on (:func:`_legacy_filer_matches`).
-    Entries are looked up only on ``group_docket_ids``, and sibling-docket
-    copies of the same filing collapse to one (:func:`_logical_entry_dedup_key`).
+    Which entry met a row:
+
+    - **Recorded** (``filed_entry_ids`` a list): the entries the extractor or
+      verify pass recorded — only those the model judged to be the filing
+      itself (``party_filing: true``) are ever recorded — and only while
+      they were recorded for the row's current due date
+      (:func:`recorded_for_current_due`). No rule over the docket text
+      second-guesses them: the recording model read the entry. ``[]`` means
+      none was recorded, and nothing is guessed.
+    - **Guessed** (NULL — only rows that predate the column):
+      :func:`_legacy_filing_candidate`, accepted only when it names a filer
+      the rule can resolve (:func:`_names_party_filer`), isn't court-issued
+      (:func:`_is_court_issued`), is an amicus brief only for an amicus
+      deadline, and comes from the party the deadline calls on
+      (:func:`_legacy_filer_matches`) — heuristics checked against all 65
+      such rows in the store.
+
+    Both kinds then pass the date check (:func:`_filing_timing`). Entries are
+    looked up only on ``group_docket_ids``, and sibling-docket copies of the
+    same filing collapse to one (:func:`_logical_entry_dedup_key`).
     """
     group_ids = list(group_docket_ids)
     rows = [dict(d) for d in deadlines]
@@ -1876,12 +1930,12 @@ def _deadline_filings(
     lookup: set[int] = set()
     for d in eligible:
         recorded = d.get("filed_entry_ids")
+        ids: list[int] = []
         if recorded is None:
             cand = _legacy_filing_candidate(d)
             ids = [cand] if cand is not None else []
             legacy_keys.add(d["deadline_key"])
-        else:
-            ids = []
+        elif recorded_for_current_due(d):
             for i in recorded:
                 try:
                     ids.append(int(i))
@@ -1918,27 +1972,8 @@ def _deadline_filings(
             entry = by_id.get(eid)
             if entry is None:
                 continue
-            # Recorded or guessed, a filing must NAME a party as its filer
-            # ("... by USA", "filed by Anthropic PBC") — the extractor's own
-            # MARK_FILED has landed on a minute order granting the motion
-            # (the us-v-ashtor shape). Court orders, minute entries, and
-            # clerk receipts name no party filer ("held before Judge ...",
-            # "Signed by District Judge ..."), so they fail without anyone
-            # having to list their many head forms. ``_is_court_issued``
-            # stays as a second, free check: none of the store's accepted
-            # filings trips it. An amicus brief only meets an amicus
-            # deadline. The party MATCH applies to the guessed filing only —
-            # a recorded one was chosen by a model that read the entry, and
-            # most deadline keys name no party at all.
-            caption = _caption_for(store, d, entry)
-            if (
-                not _names_party_filer(entry, caption)
-                or _is_court_issued(entry)
-                or (_is_amicus_filing(entry) and not _is_amicus_deadline(d))
-            ):
-                continue
-            if d["deadline_key"] in legacy_keys and not _legacy_filer_matches(
-                d, entry, caption
+            if d["deadline_key"] in legacy_keys and not _legacy_guess_accepted(
+                d, entry, _caption_for(store, d, entry)
             ):
                 continue
             timing = _filing_timing(d, entry, set_on)
@@ -1959,14 +1994,11 @@ def _deadline_filings(
             d["filed_on"] = dates.pop()
         per_row.append((d, filings))
 
-    # Documents: newest due date first, capped, after the newest disposition.
+    # Candidate documents, newest due date first, after the newest
+    # disposition; one item per logical filing, naming every row it met.
     per_row.sort(key=lambda item: item[0].get("due_at_utc") or "", reverse=True)
     chosen: dict[tuple, dict[str, Any]] = {}
-    contributing = 0
     for d, filings in per_row:
-        if contributing >= _FILING_MAX_DEADLINES:
-            break
-        added = False
         for entry, timing in filings:
             if entry["id"] in excluded:
                 continue
@@ -1975,8 +2007,6 @@ def _deadline_filings(
             key = _logical_entry_dedup_key(entry)
             item = chosen.get(key)
             if item is None:
-                if len(chosen) >= _FILING_MAX_DOCUMENTS:
-                    continue
                 item = dict(entry)
                 item["_deadline_keys"] = []
                 item["_deadline_titles"] = []
@@ -1986,10 +2016,22 @@ def _deadline_filings(
             item["_deadline_titles"].append(d.get("title") or d["deadline_key"])
             if timing != "on_time":
                 item["_show_date"] = False
-            added = True
-        if added:
-            contributing += 1
     return rows, list(chosen.values())
+
+
+def _legacy_guess_accepted(
+    deadline: dict[str, Any], entry: dict[str, Any], caption: Optional[str]
+) -> bool:
+    """The audited heuristics for a GUESSED filing (rows that predate the
+    ``filed_entry_ids`` column only): it names a filer the rule can resolve, isn't
+    court-issued, is an amicus brief only for an amicus deadline, and comes
+    from the party the deadline calls on."""
+    return (
+        _names_party_filer(entry, caption)
+        and not _is_court_issued(entry)
+        and not (_is_amicus_filing(entry) and not _is_amicus_deadline(deadline))
+        and _legacy_filer_matches(deadline, entry, caption)
+    )
 
 
 def _filing_documents(
@@ -1998,13 +2040,17 @@ def _filing_documents(
     *,
     allow_ocr: bool,
 ) -> list[dict[str, Any]]:
-    """Turn :func:`_deadline_filings`'s entries into prompt documents.
+    """Turn :func:`_deadline_filings`'s candidates into prompt documents.
 
-    Reuses :func:`_attach_text` (the same text chain as every other
-    document — CourtListener ``plain_text``, else we extract the PDF text
-    ourselves, OCR included) WITHOUT the description fallback: a filing with
-    no readable document is dropped as a document (its row keeps
-    ``filed_on``). Drops a filing whose text matches a document already in
+    Walks the candidates newest due date first and stops at the limits —
+    at most ``_FILING_MAX_DOCUMENTS`` documents, drawn from at most
+    ``_FILING_MAX_DEADLINES`` met deadlines — counting only filings that
+    yield readable text, so a filing whose PDF isn't available doesn't use
+    up a slot. Text comes from :func:`_attach_text` (the same chain as every
+    other document — CourtListener ``plain_text``, else we extract the PDF
+    text ourselves, OCR included) WITHOUT the description fallback; a filing
+    with no readable document is skipped (its row keeps ``filed_on``).
+    Drops a filing whose text matches a document already in
     ``already_included`` (the primary / disposition set), cuts each text to
     ``llm.FILING_CHAR_BUDGET`` characters, clears ``date_filed`` for a late
     filing (so the header doesn't state a date the row withholds), and
@@ -2012,23 +2058,31 @@ def _filing_documents(
     those filings add text to the citation corpus, which already holds
     stored ``plain_text``.
     """
-    if not filing_entries:
-        return []
-    meta = {e.get("id"): e for e in filing_entries}
     seen_text = {
         fp for fp in (_text_fingerprint(d.get("text")) for d in already_included) if fp
     }
     seen_ids = {d.get("entry_id") for d in already_included}
     out: list[dict[str, Any]] = []
-    for doc in _attach_text(
-        filing_entries, allow_ocr=allow_ocr, allow_description_fallback=False
-    ):
-        entry = meta.get(doc.get("entry_id")) or {}
+    contributing: set[str] = set()
+    for entry in filing_entries:
+        if len(out) >= _FILING_MAX_DOCUMENTS:
+            break
+        keys = list(entry.get("_deadline_keys") or [])
+        if contributing and len(contributing | set(keys)) > _FILING_MAX_DEADLINES:
+            continue
+        if entry.get("id") in seen_ids:
+            continue
+        docs = _attach_text(
+            [entry], allow_ocr=allow_ocr, allow_description_fallback=False
+        )
+        if not docs:
+            continue
+        doc = docs[0]
         fp = _text_fingerprint(doc.get("text"))
-        if doc.get("entry_id") in seen_ids or (fp and fp in seen_text):
+        if fp and fp in seen_text:
             continue
         doc["text"] = (doc.get("text") or "")[: llm.FILING_CHAR_BUDGET]
-        doc["deadline_keys"] = list(entry.get("_deadline_keys") or [])
+        doc["deadline_keys"] = keys
         doc["deadline_titles"] = list(entry.get("_deadline_titles") or [])
         if not entry.get("_show_date", True):
             doc["date_filed"] = None
@@ -2036,6 +2090,7 @@ def _filing_documents(
             (rd.get("plain_text") or "").strip()
             for rd in entry.get("recap_documents") or []
         )
+        contributing |= set(keys)
         out.append(doc)
     return out
 

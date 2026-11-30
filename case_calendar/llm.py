@@ -609,6 +609,11 @@ Action types (emit ALONGSIDE hearing actions in the same `actions` array):
                         conservatively — only when the new entry is plainly the
                         filing the deadline was for (the deadline was "Reply in
                         support of MTD" and this entry IS the reply being filed).
+                        ALWAYS set `party_filing`: true only when THIS entry is
+                        itself the document filed to meet the deadline (by a
+                        party, or by an amicus for an amicus deadline); false
+                        when it is an order, minute entry, clerk's note, or
+                        endorsement about the filing, or anything else.
 
 There is NO UPDATE_DETAILS for deadlines — they have a simpler shape (date +
 title) with no judge, courtroom, or dial-in to update. So when an order:
@@ -698,6 +703,9 @@ entries.
       "notes": "string" | null,       // verbatim trigger language on conditional
                                       // deadlines; ≤200 chars, no embedded `"`,
                                       // no newlines
+      "party_filing": true | false,   // MARK_FILED only (required there): is
+                                      // this entry itself the filing made to
+                                      // meet the deadline?
       "reason": "string"
     }
   ]
@@ -760,6 +768,11 @@ _ACTION_PROPERTIES: dict[str, Any] = {
     "notes": _nullable("string"),
     "reason": _nullable("string"),
     "conditional": _nullable("boolean"),
+    # MARK_FILED only: the model's judgment that the entry is itself the
+    # filing made to meet the deadline (not an order / minute entry / clerk
+    # note about it). Nullable like every non-discriminator field; ``sync``
+    # records the entry as the filing only on a literal ``true``.
+    "party_filing": _nullable("boolean"),
 }
 
 # JSON Schema for the ``extract_actions`` output, fed UNCONDITIONALLY to the
@@ -1199,11 +1212,15 @@ HEARING-ONLY actions (DO NOT emit these for deadline candidates):
 
 DEADLINE-ONLY action (DO NOT emit for hearing candidates):
 
-- {"type": "MARK_FILED", "entry_id": <eid>, "reason": "..."}
+- {"type": "MARK_FILED", "entry_id": <eid>, "party_filing": true|false,
+   "reason": "..."}
   Recent entries show the required filing was made — the deadline is
   met. ``entry_id`` is the eid of the recent entry that IS the filing
   (copy it from the entry's "eid=" label; never an id you were not
-  shown).
+  shown). ``party_filing`` is required: true only when that entry is
+  itself the document filed to meet the deadline (by a party, or by an
+  amicus for an amicus deadline); false when it is an order, minute
+  entry, clerk's note, or endorsement about the filing.
 
 Decision priority:
 1. (HEARINGS) If the hearing's start time has already passed AND a
@@ -2534,8 +2551,8 @@ its arguments or factual assertions as findings or established facts. If a
 document in that section is plainly not the filing its deadline called for
 (a different party's brief, an unrelated motion), ignore it — and then do
 not state that row's ``filed_on`` either; say the filing was made "by" the
-due date instead. Whether a met
-deadline is worth mentioning at all still follows DETAIL PRIORITY above.
+due date instead. Whether a met deadline is worth mentioning at all still
+follows DETAIL PRIORITY above.
 
 CRITICAL — operator-supplied context is BACKGROUND FOR YOU, never material to
 attribute to the reader. The AGGREGATION NOTE and any NOTE FROM OPERATOR exist

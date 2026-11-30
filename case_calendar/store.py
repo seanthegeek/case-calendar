@@ -164,6 +164,7 @@ CREATE TABLE IF NOT EXISTS deadlines (
     docket_id INTEGER,            -- docket whose entry most recently updated this row
     source_entry_ids TEXT NOT NULL, -- JSON list of entry IDs
     filed_entry_ids TEXT,         -- JSON list of the entry IDs recorded as the filing(s) that met the deadline; [] = none recorded (every new row starts here); NULL = the row predates the column
+    filed_for_due_at_utc TEXT,    -- the due_at_utc the recorded filings met; the summary ignores them once the row's due date moves
     last_updated TEXT NOT NULL,
     PRIMARY KEY (case_id, deadline_key)
 );
@@ -346,6 +347,8 @@ class Store:
             # filing from source_entry_ids for those (see
             # summary._legacy_filing_candidate).
             ("deadlines", "filed_entry_ids", "TEXT"),
+            # The due date the recorded filings met (see upsert_deadline).
+            ("deadlines", "filed_for_due_at_utc", "TEXT"),
             ("case_summaries", "stale", "INTEGER NOT NULL DEFAULT 0"),
             ("case_summaries", "stale_since", "TEXT"),
             # Which version of the summary-relevance rules this docket's
@@ -1633,32 +1636,25 @@ class Store:
             "WHERE case_id=? AND deadline_key=?",
             (d["case_id"], d["deadline_key"]),
         ).fetchone()
+        #
+        # ``filed_for_due_at_utc`` is the due date the recorded filings met.
+        # The summary ignores the recorded filings once the row's due date
+        # (court-local day) no longer matches it — an extension re-opened
+        # the deadline, so the old filing didn't meet the new date. Tying
+        # each recording to its date replaces clearing the list on every
+        # path that can move a row: no path can forget it. Same COALESCE
+        # rule as filed_entry_ids.
         filed_ids = d.get("filed_entry_ids")
         if prior is None and "filed_entry_ids" not in d:
-            filed_ids = []
-        # A met row that is re-opened to a NEW due date (an extension) or
-        # cancelled no longer has a filing that met it: clear the record to
-        # [] so a later MARK_FILED that can't name its filing doesn't inherit
-        # the old one and its old date. Whatever the caller passes
-        # (CANCEL_DEADLINE copies the stored row). An identical re-add — the
-        # extractor re-reading the entry that created the row emits the same
-        # ADD_DEADLINE, which sets it back to pending — keeps the filing.
-        if (
-            prior is not None
-            and prior["status"] == "met"
-            and d["status"] != "met"
-            and (
-                d["status"] == "cancelled" or prior["due_at_utc"] != d.get("due_at_utc")
-            )
-        ):
             filed_ids = []
         self.conn.execute(
             """
             INSERT INTO deadlines
             (case_id, deadline_key, title, due_at_utc, timezone, notes, audit_notes,
              status, significance, deadline_type, gcal_event_id,
-             docket_id, source_entry_ids, filed_entry_ids, last_updated)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             docket_id, source_entry_ids, filed_entry_ids, filed_for_due_at_utc,
+             last_updated)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(case_id, deadline_key) DO UPDATE SET
               title=excluded.title,
               due_at_utc=excluded.due_at_utc,
@@ -1672,6 +1668,9 @@ class Store:
               docket_id=COALESCE(excluded.docket_id, deadlines.docket_id),
               source_entry_ids=excluded.source_entry_ids,
               filed_entry_ids=COALESCE(excluded.filed_entry_ids, deadlines.filed_entry_ids),
+              filed_for_due_at_utc=COALESCE(
+                  excluded.filed_for_due_at_utc, deadlines.filed_for_due_at_utc
+              ),
               last_updated=excluded.last_updated
             """,
             (
@@ -1689,6 +1688,7 @@ class Store:
                 d.get("docket_id"),
                 json.dumps(d.get("source_entry_ids", [])),
                 json.dumps(list(filed_ids)) if filed_ids is not None else None,
+                d.get("filed_for_due_at_utc"),
                 _now(),
             ),
         )
