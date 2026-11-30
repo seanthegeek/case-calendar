@@ -12,6 +12,35 @@ adheres to [Semantic Versioning][semver].
 
 ### Fixed
 
+- **A case summary now reads, dates and links the filing that met a
+  deadline.** A deadline marked met reached the summary model with no filing
+  date and no document, so the D.C. Circuit 26-1049 summary said
+  "respondents filed their response by November 18, 2026", unlinked, for a
+  response filed on November 18. Both ways a deadline gets marked met (the
+  per-entry extractor and the end-of-sync check) now record which docket
+  entry was the filing, in a new `deadlines.filed_entry_ids` column. The
+  summary gets the filing date when the filing came in on time, and, for
+  the two met deadlines with the newest due dates that have a filing
+  document to add, the filing itself as a document it can link (we extract
+  the PDF text ourselves when CourtListener's `plain_text` is empty). The
+  summary can then say "filed their response on November 18, 2026". A court
+  order is never treated as the filing, even when the extractor marked the
+  deadline met on it, and an amicus brief only meets an amicus deadline.
+  Deadlines marked met before this change use their last source entry
+  instead, but only when it isn't court-issued, passes the date check, and
+  was filed by the party the deadline calls on; otherwise they get nothing.
+  A second filing on a met deadline, or a later change to a recorded filing
+  (its PDF becoming available), marks the summary for regeneration; a met
+  deadline that is re-opened or cancelled loses its recorded filing.
+  **Back up the store before upgrading** — opening it adds the column (copy
+  the `.sqlite` file together with its `-wal` and `-shm` files, or run
+  `PRAGMA wal_checkpoint(TRUNCATE)` first). Run
+  `case-calendar summarize --force` afterwards to regenerate existing
+  summaries.
+- **Two reconcile tests no longer depend on today's date.** The
+  `TestReconcilePendingDocuments` tests compared a "last checked" time
+  stamped from the real clock with a fixed 2027-01-01 run, so they started
+  failing in mid-November 2026. They now pin the store's clock.
 - **A one-word link after "and" now takes the words that follow it.** The
   link-widening backstop never pulls a conjunction into a link, so a
   summary that read "convicted at trial and [sentenced] to 200 months" (the

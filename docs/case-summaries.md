@@ -17,7 +17,7 @@ they don't).
 
 ## What gets summarized
 
-The summary pipeline pulls three sets of source documents for each docket:
+The summary pipeline gathers these inputs for each docket:
 
 1. **Primary document** — the latest indictment / superseding indictment /
    information for criminal dockets; the latest amended complaint / complaint
@@ -33,6 +33,12 @@ The summary pipeline pulls three sets of source documents for each docket:
    pointed the pipeline at to fill a CourtListener data gap.
 4. **Operator-provided aggregation notes** (optional, see
    [`aggregation_note`](#multi-docket-aggregation) below) — Additional text provided for clarification.
+5. **Filings that met a deadline** — when a deadline in the scaffold below
+   is marked met, the party's filing that met it (a brief, a response, a
+   status report). These are context and link targets only: the summary
+   can say the filing was made, when, and link it, but never treats its
+   arguments as findings. See
+   [Filings that met a deadline](#filings-that-met-a-deadline) below.
 
 Those documents — plus a structured scaffold of the hearings and deadlines
 the extractor already recorded — go into a single LLM call. The model returns
@@ -84,6 +90,56 @@ when the court files it as a separate document.
 
 There is nothing to configure; links appear automatically once summaries are
 enabled.
+
+## Filings that met a deadline
+
+A deadline the extractor marks met used to reach the summary model only as a
+row with status `met` — no filing date and no document. So the D.C. Circuit
+summary for anthropic-v-dow (26-1049) said "respondents filed their response
+by November 18, 2026", unlinked, for a response filed *on* November 18.
+
+Now, when the extractor or the end-of-sync check marks a deadline met, it
+records which docket entry was the filing. The summary pipeline then gives
+the model, for each met deadline that isn't `minor`:
+
+- **The filing date**, when the filing was docketed on or before the due
+  date (in the court's local time). The summary can then say "filed their
+  response on November 18, 2026".
+- **The filing itself**, as a linkable document, for the two met deadlines
+  with the newest due dates that have a filing document to add (three documents at most, 12,000 characters each). Its text comes
+  through the same chain as every other document: CourtListener's
+  `plain_text` when it has one, otherwise we extract the PDF text ourselves
+  (OCR included).
+
+A filing docketed up to a week after its due date still reaches the model as
+a link target, but without a date (and with any dates stripped from its
+docket text), because the docketing date can trail the date it was served.
+One filed later than that, or before the deadline was set, is ignored.
+Filings dated before the docket's newest disposition don't reach the model
+as documents. A court order or minute entry is never treated as the filing,
+even when the extractor marked the deadline met on it, and an amicus brief
+only meets an amicus deadline.
+
+Deadlines marked met before this was added have no filing recorded. For
+those, the pipeline uses the deadline's last source entry, but only when
+all of these hold:
+
+- it isn't court-issued (an order, minute entry, or judgment);
+- it passes the date check above;
+- whoever filed it is the party the deadline calls on, judged against the
+  docket's caption. A "government" deadline needs a filing by the United
+  States or its agencies, and a "defendants" deadline needs one by the side
+  named second in the caption.
+
+If either party can't be told from the deadline's name or the entry's
+description, the pipeline adds nothing for that deadline: no document and
+no filing date.
+
+When a second filing is recorded on a deadline that is already met, or a
+recorded filing changes later (for example its PDF becomes available), the
+summary is marked for regeneration. When a met deadline is re-opened (an
+extension) or cancelled, its recorded filing is cleared, so a later "met"
+can't reuse the old filing or its date.
 
 ## Enabling summaries
 

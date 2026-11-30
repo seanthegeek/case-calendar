@@ -31,6 +31,8 @@ from case_calendar.summary import (
 )
 from case_calendar.sync import CaseConfig as _Case, ExtraDocument
 
+from .conftest import must
+
 
 # ---------------------------------------------------------------------------
 # Test doubles
@@ -6099,3 +6101,1272 @@ class TestRestitutionAdvisoryWiring:
         monkeypatch.setattr(summary.llm, "generate_docket_summary", fake)
         summarize_docket(cl=cl, store=store, case=case, docket_id=1)
         assert calls and calls[0]["restitution_unreadable"] is True
+
+
+# ---------------------------------------------------------------------------
+# Filings that met a deadline
+# ---------------------------------------------------------------------------
+
+
+def _store_entry(
+    store, docket_id, eid, desc, date, *, number=None, docs=(), short_description=""
+):
+    """Store an entry the way sync keeps a body-bearing one."""
+    store.mark_entry(
+        docket_id,
+        eid,
+        f"{date}T00:00:00+00:00",
+        f"fp{eid}",
+        date_filed=date,
+        entry_number=number if number is not None else eid,
+        description=desc,
+        short_description=short_description,
+        recap_documents=list(docs),
+    )
+
+
+def _rd(rd_id, *, path=None, plain_text=None, description=None):
+    return {
+        "id": rd_id,
+        "document_number": str(rd_id),
+        "attachment_number": None,
+        "description": description,
+        "is_available": True,
+        "is_sealed": False,
+        "filepath_ia": None,
+        "filepath_local": path,
+        "plain_text": plain_text,
+    }
+
+
+def _met_deadline(store, case_id, key, *, due, tz, docket_id, sources, **over):
+    row = {
+        "case_id": case_id,
+        "deadline_key": key,
+        "title": over.pop("title", key.replace("-", " ").title()),
+        "due_at_utc": due,
+        "timezone": tz,
+        "notes": None,
+        "status": "met",
+        "significance": "major",
+        "deadline_type": "response",
+        "docket_id": docket_id,
+        "source_entry_ids": sources,
+    }
+    row.update(over)
+    store.upsert_deadline(row)
+    return must(store.get_deadline(case_id, key))
+
+
+# Verbatim from the anthropic-v-dow D.C. Cir. 26-1049 store rows.
+_CADC_SOURCES = {
+    481660852: (
+        "2026-10-15",
+        "CLERK'S ORDER [2198350] filed directing respondents' response to "
+        "petitioner's petition for panel rehearing [2197902-3]. Response to "
+        "petition for panel rehearing due 10/30/2026. The response may not "
+        "exceed 3,900 words. Absent an order of the court, a reply to the "
+        "response will not be accepted for filing. [26-1049, 26-1162] "
+        "[Entered: 10/15/2026 01:58 PM]",
+    ),
+    482582801: (
+        "2026-10-23",
+        "[VACATED PURSUANT TO ORDER FILED 11/03/2026] -- PER CURIAM ORDER "
+        "[2199814] filed granting respondents' motion to extend time to file a "
+        "response to the petition for panel rehearing [2199042-2]. The response "
+        "is now due no later than November 13, 2026. Before Judges: Henderson, "
+        "Katsas and Rao. [26-1049, 26-1162]--[Edited 11/05/2026 by DJR] "
+        "[Entered: 10/23/2026 09:24 AM]",
+    ),
+    484261736: (
+        "2026-11-03",
+        "CLERK'S ORDER [2201653] filed vacating the court’s order filed October "
+        "23, 2026 [2199814-3]. It is FURTHER ORDERED, on the court's own motion, "
+        "that within 15 days of the date of this order, respondents file a "
+        "response to petitioner’s petition for panel rehearing [2197902-3] and "
+        "rehearing en banc [2197902-2]. The response may not exceed 3,900 words. "
+        "Absent an order of the court, a reply to the response will not be "
+        "accepted for filing. [26-1049, 26-1162] [Entered: 11/03/2026 03:30 PM]",
+    ),
+}
+_CADC_RESPONSE = (
+    "RESPONSE [2204024] to petition for rehearing en banc [2197902-2], petition "
+    "for rehearing [2197902-3] filed by Peter B. Hegseth and United States "
+    "Department of War in 26-1049, 26-1162 [Service Date: 11/18/2026 by CM/ECF "
+    "NDA] Length Certification: 3898 words. [26-1049, 26-1162] (Janda, Sean)"
+)
+_CADC_RESPONSE_PATH = (
+    "recap/gov.uscourts.cadc.42923/gov.uscourts.cadc.42923.1208909414.0.pdf"
+)
+_CADC_KEY = "respondents-response-to-petition-for-panel-rehearing"
+
+
+def _seed_criminal_docket(store, docket_id=1, caption="United States v. Doe"):
+    store.upsert_docket_meta(
+        docket_id,
+        {"docket_number": "1:25-cr-1", "court_id": "dcd", "case_name": caption},
+    )
+
+
+class TestDeadlineFilings:
+    """The filing that met a deadline reaches the summary model with its
+    text, a link token, and (when safe) its filing date — the D.C. Cir.
+    26-1049 regression, where the summary said "respondents filed their
+    response by November 18, 2026" with no link for a response filed ON
+    November 18 that the model never saw."""
+
+    DKT = 72380208
+
+    def _seed_cadc(self, store, patch_pdf, *, filed_entry_ids=None):
+        store.upsert_docket_meta(
+            self.DKT,
+            {
+                "docket_number": "26-1049",
+                "case_name": "Anthropic PBC v. United States Department of War",
+                "court_id": "cadc",
+                "absolute_url": "/docket/72380208/anthropic-pbc-v-united-states-department-of-war/",
+            },
+        )
+        store.upsert_court("cadc", "D.C. Cir.", "CADC", "U.S. Court of Appeals, D.C.")
+        _store_entry(
+            store,
+            self.DKT,
+            456320233,
+            "PETITION FOR REVIEW [2162687] of a decision by federal agency filed "
+            "by Anthropic PBC",
+            "2026-03-09",
+            docs=[_rd(1001, path="recap/petition.pdf", plain_text="PETITION BODY")],
+        )
+        _store_entry(
+            store,
+            self.DKT,
+            479407464,
+            "PER CURIAM JUDGMENT [2194982] filed that the petitions for review "
+            "be denied, for the reasons in the accompanying opinion . Before "
+            "Judges: Henderson, Katsas and Rao. [26-1049, 26-1162] [Entered: "
+            "09/25/2026 10:46 AM]",
+            "2026-09-25",
+            docs=[
+                _rd(
+                    1002,
+                    path="recap/judgment.pdf",
+                    plain_text="JUDGMENT BODY",
+                    description="Judgment w/Opinion Filed (Merits Panel)",
+                )
+            ],
+        )
+        for eid, (date, desc) in _CADC_SOURCES.items():
+            _store_entry(store, self.DKT, eid, desc, date, docs=[_rd(eid + 1)])
+        # The response: no stored plain_text — we extract the PDF text
+        # ourselves (patch_pdf stands in for that chain).
+        _store_entry(
+            store,
+            self.DKT,
+            486117661,
+            _CADC_RESPONSE,
+            "2026-11-18",
+            number=1208909414,
+            docs=[
+                _rd(
+                    502013863,
+                    path=_CADC_RESPONSE_PATH,
+                    plain_text=None,
+                    description="Response to Petition Filed",
+                )
+            ],
+        )
+        patch_pdf["texts"] = {
+            1001: "PETITION BODY",
+            1002: "JUDGMENT BODY",
+            502013863: "RESPONDENTS' RESPONSE TO PETITION FOR REHEARING EN BANC "
+            + "argument " * 20,
+        }
+        over = {}
+        if filed_entry_ids is not None:
+            over["filed_entry_ids"] = filed_entry_ids
+        return _met_deadline(
+            store,
+            "anthropic-v-dow",
+            _CADC_KEY,
+            title="Respondents Response To Petition For Panel Rehearing",
+            due="2026-11-18T21:00:00+00:00",
+            tz="America/New_York",
+            docket_id=self.DKT,
+            sources=[481660852, 482582801, 484261736, 486117661],
+            **over,
+        )
+
+    def _case(self):
+        return _Case(
+            case_id="anthropic-v-dow",
+            name="Anthropic v. Department of War",
+            dockets=[self.DKT],
+            calendar="tech",
+        )
+
+    def test_cadc_26_1049_response_reaches_model_with_token_and_date(
+        self, store, patch_pdf, monkeypatch
+    ):
+        # The real row has nothing recorded (filed_entry_ids NULL), so this
+        # also exercises the fallback for rows written before the column.
+        row = self._seed_cadc(store, patch_pdf)
+        assert row.get("filed_entry_ids") is None
+        calls: list[dict[str, Any]] = []
+
+        def _fake(**kwargs):
+            calls.append(kwargs)
+            filings = kwargs.get("filing_documents") or [{"ref": "D9"}]
+            return (
+                "Anthropic PBC petitioned for review. Respondents "
+                f"[filed their response](doc:{filings[0]['ref']}) on November 18, 2026.",
+                "fake/model",
+            )
+
+        monkeypatch.setattr(summary.llm, "generate_docket_summary", _fake)
+        out = summarize_docket(
+            cl=_FakeCourtListener({}),
+            store=store,
+            case=self._case(),
+            docket_id=self.DKT,
+        )
+        assert out is not None
+        assert len(calls) == 1
+        call = calls[0]
+        filings = call.get("filing_documents") or []
+        assert [f["entry_id"] for f in filings] == [486117661]
+        filing = filings[0]
+        assert filing["text"].startswith("RESPONDENTS' RESPONSE")
+        assert filing["date_filed"] == "2026-11-18"
+        assert filing["ref"] == "D3"  # after the petition (D1) and judgment (D2)
+        (dl,) = [d for d in call["deadlines"] if d["deadline_key"] == _CADC_KEY]
+        assert dl["filed_on"] == "2026-11-18"
+        assert dl["filing_refs"] == ["D3"]
+        # The store row itself is not mutated by the prompt annotations.
+        stored = must(store.get_deadline("anthropic-v-dow", _CADC_KEY))
+        assert "filed_on" not in stored and "filing_refs" not in stored
+        persisted = must(store.get_docket_summary("anthropic-v-dow", "26-1049", "cadc"))
+        assert (
+            f"[filed their response](https://storage.courtlistener.com/{_CADC_RESPONSE_PATH})"
+            " on November 18, 2026"
+        ) in persisted["summary"]
+        assert 486117661 in persisted["source_entry_ids"]
+
+    def test_recorded_filing_is_used_as_recorded(self, store, patch_pdf):
+        row = self._seed_cadc(store, patch_pdf, filed_entry_ids=[486117661])
+        rows, entries = summary._deadline_filings(store, [row], [self.DKT], [])
+        assert [e["id"] for e in entries] == [486117661]
+        assert entries[0]["_show_date"] is True
+        assert entries[0]["_deadline_keys"] == [_CADC_KEY]
+        assert rows[0]["filed_on"] == "2026-11-18"
+
+    # --- the fallback for rows with nothing recorded ---
+
+    def test_legacy_fallback_rejects_a_court_issued_last_source(self, store):
+        # us-v-ashtor: the row's last source is the magistrate's minute
+        # order, not a filing (verbatim head).
+        store.upsert_docket_meta(1, {"docket_number": "1:25-cr-1", "court_id": "flsd"})
+        _store_entry(store, 1, 473666963, "MOTION for Bond", "2025-02-05")
+        _store_entry(
+            store,
+            1,
+            473666966,
+            "Minute Order for proceedings held before Magistrate Judge Eduardo I. "
+            "Sanchez: granting 16 Defendant's Ore Tenus Motion to Appoint Counsel.",
+            "2025-02-06",
+        )
+        row = _met_deadline(
+            store,
+            "us-v-ashtor",
+            "response-to-joint-oral-motion-for-bond-ashtor",
+            due="2025-02-20T21:00:00+00:00",
+            tz="America/New_York",
+            docket_id=1,
+            sources=[473666963, 473666966],
+        )
+        rows, entries = summary._deadline_filings(store, [row], [1], [])
+        assert entries == []
+        assert "filed_on" not in rows[0]
+
+    def test_legacy_fallback_needs_two_sources(self, store):
+        # A lone source is the entry that created the row — it cannot also
+        # be the filing that met it.
+        _seed_criminal_docket(store)
+        _store_entry(store, 1, 5, "STATUS REPORT by USA", "2026-01-05")
+        row = _met_deadline(
+            store,
+            "c",
+            "govt-status-report",
+            due="2026-01-06T21:00:00+00:00",
+            tz="America/New_York",
+            docket_id=1,
+            sources=[5],
+        )
+        assert summary._deadline_filings(store, [row], [1], [])[1] == []
+
+    def _recorded_row(self, store, *, key, filing_desc):
+        store.upsert_docket_meta(1, {"docket_number": "x", "court_id": "dcd"})
+        _store_entry(store, 1, 1, "ORAL MOTION to Appoint Counsel", "2026-01-01")
+        _store_entry(store, 1, 2, filing_desc, "2026-01-05")
+        return _met_deadline(
+            store,
+            "c",
+            key,
+            due="2026-01-06T21:00:00+00:00",
+            tz="America/New_York",
+            docket_id=1,
+            sources=[1, 2],
+            filed_entry_ids=[2],
+        )
+
+    def test_recorded_court_order_is_not_a_filing(self, store):
+        # The extractor's own MARK_FILED can land on the minute order that
+        # granted the motion (the us-v-ashtor shape, verbatim head). Its date
+        # must not be given to the model as the date the response was filed.
+        row = self._recorded_row(
+            store,
+            key="response-to-motion-to-appoint-counsel-ashtor",
+            filing_desc="Minute Order for proceedings held before Magistrate "
+            "Judge Eduardo I. Sanchez: granting 16 Defendant's Ore Tenus Motion "
+            "to Appoint Counsel.",
+        )
+        rows, entries = summary._deadline_filings(store, [row], [1], [])
+        assert entries == [] and "filed_on" not in rows[0]
+
+    def test_recorded_amicus_brief_only_meets_an_amicus_deadline(self, store):
+        brief = (
+            "Brief of Amici Curiae Former Senior National Security Government "
+            "Officials filed byFormer Senior National Security Government Officials."
+        )
+        row = self._recorded_row(store, key="defendants-opposition", filing_desc=brief)
+        assert summary._deadline_filings(store, [row], [1], [])[1] == []
+        amicus = _met_deadline(
+            store,
+            "c",
+            "amicus-briefs",
+            due="2026-01-06T21:00:00+00:00",
+            tz="America/New_York",
+            docket_id=1,
+            sources=[1, 2],
+            filed_entry_ids=[2],
+        )
+        assert [
+            e["id"] for e in summary._deadline_filings(store, [amicus], [1], [])[1]
+        ] == [2]
+
+    def test_recorded_filing_needs_no_party_match(self, store):
+        # The party check is for the fallback's guess only: a recorded filing
+        # whose deadline names no party is still used.
+        row = self._recorded_row(
+            store,
+            key="sentencing-memo-martino",
+            filing_desc="SENTENCING MEMORANDUM by USA as to Angelo Martino",
+        )
+        assert [
+            e["id"] for e in summary._deadline_filings(store, [row], [1], [])[1]
+        ] == [2]
+
+    def test_accepted_legacy_filing_ids(self, store):
+        _seed_criminal_docket(store)
+        _store_entry(store, 1, 1, "ORDER", "2026-01-01")
+        _store_entry(store, 1, 2, "OPPOSITION by USA as to Doe", "2026-01-05")
+        row = _met_deadline(
+            store,
+            "c",
+            "govt-opposition",
+            due="2026-01-06T21:00:00+00:00",
+            tz="America/New_York",
+            docket_id=1,
+            sources=[1, 2],
+        )
+        assert summary.accepted_legacy_filing_ids(store, row) == [2]
+        # A row whose docket was never cached still answers (no group).
+        orphan = dict(row, docket_id=None)
+        assert summary.accepted_legacy_filing_ids(store, orphan) == []
+
+    # --- the party check (rows with nothing recorded only) ---
+
+    def _legacy_row(self, store, *, caption, key, title, filing_desc):
+        store.upsert_docket_meta(
+            1, {"docket_number": "x", "court_id": "dcd", "case_name": caption}
+        )
+        _store_entry(store, 1, 1, "ORDER setting a deadline", "2026-01-01")
+        _store_entry(store, 1, 2, filing_desc, "2026-01-05")
+        return _met_deadline(
+            store,
+            "c",
+            key,
+            title=title,
+            due="2026-01-06T21:00:00+00:00",
+            tz="America/New_York",
+            docket_id=1,
+            sources=[1, 2],
+        )
+
+    def test_amici_brief_does_not_meet_a_defendants_deadline(self, store):
+        # anthropic-v-dow defendants-opposition-cross-msj: the last source was
+        # an amici curiae brief (verbatim).
+        row = self._legacy_row(
+            store,
+            caption="Anthropic PBC v. U.S. Department of War",
+            key="defendants-opposition-cross-msj",
+            title="Defendant's Opposition and cross-motion",
+            filing_desc="Brief of Amici Curiae Former Senior National Security "
+            "Government Officials in Support of Plaintiff's Motion for Summary "
+            "Judgment filed byFormer Senior National Security Government "
+            "Officials. (Loeb, Alexis) (Filed on 6/26/2026) (Entered: 06/26/2026)",
+        )
+        rows, entries = summary._deadline_filings(store, [row], [1], [])
+        assert entries == [] and "filed_on" not in rows[0]
+
+    def test_defendants_objections_do_not_meet_a_government_deadline(self, store):
+        # us-v-akhter govt-jury-instructions-briefing: the last source was
+        # Sohaib Akhter's own objections (verbatim).
+        row = self._legacy_row(
+            store,
+            caption="United States v. Akhter",
+            key="govt-jury-instructions-briefing",
+            title="Government's brief and argument regarding jury instructions",
+            filing_desc="Objection by Sohaib Akhter as to Muneeb Akhter, Sohaib "
+            "Akhter Sohaib Akhter's Objections and Argument Regarding Disputed "
+            "Jury Instructions (Park, Chong) (Entered: 04/20/2026)",
+        )
+        rows, entries = summary._deadline_filings(store, [row], [1], [])
+        assert entries == [] and "filed_on" not in rows[0]
+
+    def test_clerk_receipt_names_no_filer(self, store):
+        # us-v-zheng-et-al govt-indictment-deadline-zheng: the last source was
+        # the clerk's receipt of another district's papers (verbatim head).
+        row = self._legacy_row(
+            store,
+            caption="United States v. Zheng",
+            key="govt-indictment-deadline-zheng",
+            title="Government Indictment Deadline Zheng",
+            filing_desc="Rule 5(c)(3) Documents Received from USDC California "
+            "Northern District as to Stanley Yi Zheng. (Attachments: # 1 Notice "
+            "of Proceedings on Out-of-District Criminal Charges, # 2 Initial "
+            "Appearance Minutes)",
+        )
+        rows, entries = summary._deadline_filings(store, [row], [1], [])
+        assert entries == [] and "filed_on" not in rows[0]
+
+    def test_deadline_party_that_cannot_be_told_accepts_nothing(self, store):
+        # us-v-martino sentencing-memo-martino: "martino" names whom the memo
+        # concerns, not who files it, so the deadline's party is unknown —
+        # even though the government's memo is a plausible match.
+        row = self._legacy_row(
+            store,
+            caption="United States v. Martino",
+            key="sentencing-memo-martino",
+            title="Sentencing Memo Martino",
+            filing_desc="SENTENCING MEMORANDUM by USA as to Angelo Martino "
+            "(Haggerty, T) (Entered: 07/07/2026)",
+        )
+        rows, entries = summary._deadline_filings(store, [row], [1], [])
+        assert entries == [] and "filed_on" not in rows[0]
+
+    @pytest.mark.parametrize(
+        "caption,key,title,filing_desc",
+        [
+            # 26-1049: respondents are the agency and its officials.
+            (
+                "Anthropic PBC v. United States Department of War",
+                "respondents-response-to-petition-for-panel-rehearing",
+                "Respondents Response To Petition For Panel Rehearing",
+                _CADC_RESPONSE,
+            ),
+            (
+                "United States v. Akhter",
+                "defendant-reply-to-motion-to-declare-breach-of-plea",
+                "Defendant Reply To Motion To Declare Breach Of Plea",
+                "REPLY to Government's Opposition to Withdraw Plea, filed by "
+                "Muneeb Akhter in re 186 Opposition to Motion. (triv)",
+            ),
+            (
+                "Garciaguirre v. Samsung Electronics Co., Ltd.",
+                "defendants-reply-iso-mtd",
+                "Defendants Reply Iso Mtd",
+                "REPLY (re 58 MOTION to Dismiss ) filed byMicron Technology, "
+                "Inc., SK Hynix Inc., Samsung Electronics Co., Ltd., Samsung "
+                "Semiconductor, Inc.. (Nyong'o, Heather)",
+            ),
+            (
+                "Anthropic, PBC v. United States Department of War, et al.",
+                "appellant-mediation-questionnaire",
+                "Mediation Questionnaire",
+                "MEDIATION QUESTIONNAIRE filed by Appellant United States "
+                "Department of War, Appellant United States Department of the "
+                "Treasury",
+            ),
+            (
+                "United States v. Virtual Currency",
+                "joint-status-report-5",
+                "Joint status report",
+                "STATUS REPORT (JOINT) filed by Plaintiff United States of "
+                "America. (Dochterman, James)",
+            ),
+            (
+                "Anthropic PBC v. U.S. Department of War",
+                "reply-opposition",
+                "Anthropic's Reply and Opposition",
+                "REPLY filed by Anthropic PBC. (Mongan, Michael)",
+            ),
+        ],
+    )
+    def test_matching_party_is_accepted(self, store, caption, key, title, filing_desc):
+        row = self._legacy_row(
+            store, caption=caption, key=key, title=title, filing_desc=filing_desc
+        )
+        rows, entries = summary._deadline_filings(store, [row], [1], [])
+        assert [e["id"] for e in entries] == [2]
+        assert rows[0]["filed_on"] == "2026-01-05"
+
+    def test_recorded_filing_skips_the_party_check(self, store):
+        store.upsert_docket_meta(1, {"docket_number": "x", "court_id": "dcd"})
+        _store_entry(store, 1, 1, "ORDER", "2026-01-01")
+        _store_entry(store, 1, 2, "Objection by Sohaib Akhter", "2026-01-05")
+        row = _met_deadline(
+            store,
+            "c",
+            "govt-brief",
+            due="2026-01-06T21:00:00+00:00",
+            tz="America/New_York",
+            docket_id=1,
+            sources=[1, 2],
+            filed_entry_ids=[2],
+        )
+        assert [
+            e["id"] for e in summary._deadline_filings(store, [row], [1], [])[1]
+        ] == [2]
+
+    # --- the date check ---
+
+    def _late_case(self, store, *, filed, due, sources_dates=("2026-07-01",)):
+        store.upsert_docket_meta(
+            1,
+            {
+                "docket_number": "26-1049",
+                "court_id": "cadc",
+                "case_name": "Anthropic PBC v. United States Department of War",
+            },
+        )
+        _store_entry(store, 1, 1, "PER CURIAM ORDER directing briefs", sources_dates[0])
+        _store_entry(
+            store,
+            1,
+            2,
+            "RESPONDENT SUPPLEMENTAL BRIEF [2185129] filed by Peter B. Hegseth and "
+            "United States Department of War in 26-1049, 26-1162 [Service Date: "
+            "07/24/2026 ] Length of Brief: 2483 words.",
+            filed,
+            docs=[_rd(2002, path="recap/brief.pdf")],
+        )
+        return _met_deadline(
+            store,
+            "anthropic-v-dow",
+            "respondent-supplemental-brief-2",
+            due=due,
+            tz="America/New_York",
+            docket_id=1,
+            sources=[1, 2],
+        )
+
+    def test_filing_within_a_week_after_due_gets_link_but_no_date(self, store):
+        # anthropic-v-dow entry 472206093: docketed 07/27, served 07/24,
+        # against a 07/24 deadline.
+        row = self._late_case(
+            store, filed="2026-07-27", due="2026-07-24T20:00:00+00:00"
+        )
+        rows, entries = summary._deadline_filings(store, [row], [1], [])
+        assert [e["id"] for e in entries] == [2]
+        assert entries[0]["_show_date"] is False
+        assert "filed_on" not in rows[0]
+        docs = summary._filing_documents(entries, [], allow_ocr=False)
+        assert docs == []  # no text: patch_pdf not active, plain_text empty
+
+    def test_late_filing_document_has_its_date_cleared(self, store, patch_pdf):
+        row = self._late_case(
+            store, filed="2026-07-27", due="2026-07-24T20:00:00+00:00"
+        )
+        patch_pdf["texts"] = {2002: "BRIEF BODY"}
+        _, entries = summary._deadline_filings(store, [row], [1], [])
+        (doc,) = summary._filing_documents(entries, [], allow_ocr=False)
+        assert doc["date_filed"] is None
+        assert doc["url"] == "https://storage.courtlistener.com/recap/brief.pdf"
+        assert summary._grounding_dates({"filing_documents": [doc]}) == set()
+
+    def test_filing_far_after_due_is_ignored(self, store):
+        # us-v-ding: a 2026-08-28 response is the last source of a deadline
+        # due 2026-06-05 — not the filing that met it.
+        row = self._late_case(
+            store, filed="2026-08-28", due="2026-06-05T23:00:00+00:00"
+        )
+        rows, entries = summary._deadline_filings(store, [row], [1], [])
+        assert entries == []
+        assert "filed_on" not in rows[0]
+
+    def test_filing_before_the_deadline_was_set_is_ignored(self, store):
+        row = self._late_case(
+            store,
+            filed="2026-06-20",
+            due="2026-07-24T20:00:00+00:00",
+            sources_dates=("2026-07-01",),
+        )
+        assert summary._deadline_filings(store, [row], [1], [])[1] == []
+
+    def test_due_date_is_read_in_court_local_time(self, store):
+        # 2026-11-19T03:00Z is the evening of 11/18 in New York: an 11/19
+        # filing is late there, though on time by the UTC date.
+        row = self._late_case(
+            store, filed="2026-11-19", due="2026-11-19T03:00:00+00:00"
+        )
+        rows, entries = summary._deadline_filings(store, [row], [1], [])
+        assert entries[0]["_show_date"] is False
+        assert "filed_on" not in rows[0]
+
+    # --- which rows qualify, and the limits ---
+
+    def test_minor_and_unmet_rows_get_nothing(self, store):
+        store.upsert_docket_meta(1, {"docket_number": "x", "court_id": "dcd"})
+        _store_entry(store, 1, 1, "ORDER", "2026-01-01")
+        _store_entry(store, 1, 2, "STATUS REPORT by USA", "2026-01-05")
+        minor = _met_deadline(
+            store,
+            "c",
+            "minor",
+            due="2026-01-06T21:00:00+00:00",
+            tz="America/New_York",
+            docket_id=1,
+            sources=[1, 2],
+            significance="minor",
+        )
+        passed = _met_deadline(
+            store,
+            "c",
+            "passed",
+            due="2026-01-06T21:00:00+00:00",
+            tz="America/New_York",
+            docket_id=1,
+            sources=[1, 2],
+            status="passed",
+        )
+        rows, entries = summary._deadline_filings(store, [minor, passed], [1], [])
+        assert entries == []
+        assert all("filed_on" not in r for r in rows)
+
+    def test_filing_on_another_docket_group_is_not_looked_up(self, store):
+        store.upsert_docket_meta(1, {"docket_number": "x", "court_id": "dcd"})
+        _store_entry(store, 1, 1, "ORDER", "2026-01-01")
+        _store_entry(store, 9, 2, "STATUS REPORT by USA", "2026-01-05")
+        row = _met_deadline(
+            store,
+            "c",
+            "k",
+            due="2026-01-06T21:00:00+00:00",
+            tz="America/New_York",
+            docket_id=1,
+            sources=[1, 2],
+        )
+        assert summary._deadline_filings(store, [row], [1], [])[1] == []
+
+    def test_filing_before_newest_disposition_gets_date_but_no_document(self, store):
+        _seed_criminal_docket(store)
+        _store_entry(store, 1, 1, "ORDER", "2026-01-01")
+        _store_entry(store, 1, 2, "OPPOSITION by USA", "2026-01-05")
+        row = _met_deadline(
+            store,
+            "c",
+            "govt-opposition",
+            due="2026-01-06T21:00:00+00:00",
+            tz="America/New_York",
+            docket_id=1,
+            sources=[1, 2],
+        )
+        dispositions = [{"date_filed": "2026-02-01"}, {"date_filed": None}]
+        rows, entries = summary._deadline_filings(store, [row], [1], dispositions)
+        assert entries == []
+        assert rows[0]["filed_on"] == "2026-01-05"
+
+    def test_entry_already_a_primary_or_disposition_is_skipped(self, store):
+        _seed_criminal_docket(store)
+        _store_entry(store, 1, 1, "ORDER", "2026-01-01")
+        _store_entry(store, 1, 2, "SUPERSEDING INFORMATION by USA", "2026-01-05")
+        row = _met_deadline(
+            store,
+            "c",
+            "govt-information",
+            due="2026-01-06T21:00:00+00:00",
+            tz="America/New_York",
+            docket_id=1,
+            sources=[1, 2],
+        )
+        assert [
+            e["id"] for e in summary._deadline_filings(store, [row], [1], [])[1]
+        ] == [2]
+        assert (
+            summary._deadline_filings(
+                store, [row], [1], [], exclude_entry_ids=[2, None]
+            )[1]
+            == []
+        )
+
+    def test_limits_two_deadlines_three_documents_newest_first(self, store):
+        store.upsert_docket_meta(1, {"docket_number": "x", "court_id": "dcd"})
+        _store_entry(store, 1, 1, "ORDER", "2026-01-01")
+        rows = []
+        # Three met rows (due Jan 10 / 20 / 30), each met by two filings.
+        for n, day in enumerate((10, 20, 30)):
+            a, b = 10 + 2 * n, 11 + 2 * n
+            for eid in (a, b):
+                _store_entry(store, 1, eid, f"BRIEF {eid}", f"2026-01-{day:02d}")
+            rows.append(
+                _met_deadline(
+                    store,
+                    "c",
+                    f"k{day}",
+                    due=f"2026-01-{day:02d}T21:00:00+00:00",
+                    tz="America/New_York",
+                    docket_id=1,
+                    sources=[1, a, b],
+                    filed_entry_ids=[a, b],
+                )
+            )
+        out_rows, entries = summary._deadline_filings(store, rows, [1], [])
+        # Newest row (Jan 30) contributes both filings; the next (Jan 20)
+        # only one before the 3-document cap; the oldest none.
+        assert [e["id"] for e in entries] == [14, 15, 12]
+        # filed_on still goes on every eligible row.
+        assert {r["deadline_key"]: r.get("filed_on") for r in out_rows} == {
+            "k10": "2026-01-10",
+            "k20": "2026-01-20",
+            "k30": "2026-01-30",
+        }
+
+    def test_only_two_deadlines_contribute(self, store):
+        store.upsert_docket_meta(1, {"docket_number": "x", "court_id": "dcd"})
+        _store_entry(store, 1, 1, "ORDER", "2026-01-01")
+        rows = []
+        for day, eid in ((10, 10), (20, 20), (30, 30)):
+            _store_entry(store, 1, eid, f"BRIEF {eid}", f"2026-01-{day:02d}")
+            rows.append(
+                _met_deadline(
+                    store,
+                    "c",
+                    f"k{day}",
+                    due=f"2026-01-{day:02d}T21:00:00+00:00",
+                    tz="America/New_York",
+                    docket_id=1,
+                    sources=[1, eid],
+                    filed_entry_ids=[eid],
+                )
+            )
+        assert [
+            e["id"] for e in summary._deadline_filings(store, rows, [1], [])[1]
+        ] == [
+            30,
+            20,
+        ]
+
+    def test_filings_on_different_dates_get_no_filed_on(self, store):
+        store.upsert_docket_meta(1, {"docket_number": "x", "court_id": "dcd"})
+        _store_entry(store, 1, 1, "ORDER", "2026-06-01")
+        _store_entry(store, 1, 2, "PETITIONER SUPPLEMENTAL BRIEF", "2026-06-03")
+        _store_entry(store, 1, 3, "RESPONDENT SUPPLEMENTAL BRIEF", "2026-06-04")
+        row = _met_deadline(
+            store,
+            "c",
+            "supplemental-briefs",
+            due="2026-06-04T20:00:00+00:00",
+            tz="America/New_York",
+            docket_id=1,
+            sources=[1, 2, 3],
+            filed_entry_ids=[2, 3, 999],  # 999: not in the store
+        )
+        rows, entries = summary._deadline_filings(store, [row], [1], [])
+        assert sorted(e["id"] for e in entries) == [2, 3]
+        assert "filed_on" not in rows[0]
+
+    def test_malformed_ids_are_skipped(self, store):
+        # A hand-edited row with non-numeric ids must not crash the summary.
+        store.upsert_docket_meta(1, {"docket_number": "x", "court_id": "dcd"})
+        _store_entry(store, 1, 2, "STATUS REPORT by USA", "2026-01-05")
+        row = _met_deadline(
+            store,
+            "c",
+            "k",
+            due="2026-01-06T21:00:00+00:00",
+            tz="America/New_York",
+            docket_id=1,
+            sources=["bad", 2],
+            filed_entry_ids=["x", 2],
+        )
+        rows, entries = summary._deadline_filings(store, [row], [1], [])
+        assert [e["id"] for e in entries] == [2]
+        assert rows[0]["filed_on"] == "2026-01-05"
+
+    def test_row_with_no_sources_uses_its_recorded_filing(self, store):
+        store.upsert_docket_meta(1, {"docket_number": "x", "court_id": "dcd"})
+        _store_entry(store, 1, 2, "STATUS REPORT by USA", "2026-01-05")
+        row = _met_deadline(
+            store,
+            "c",
+            "k",
+            due="2026-01-06T21:00:00+00:00",
+            tz="America/New_York",
+            docket_id=1,
+            sources=[],
+            filed_entry_ids=[2],
+        )
+        assert [
+            e["id"] for e in summary._deadline_filings(store, [row], [1], [])[1]
+        ] == [2]
+
+    def test_recorded_filing_that_is_also_the_first_source_is_kept(self, store):
+        # A row whose first source IS its recorded filing has no separate
+        # "deadline was set" date to compare against.
+        store.upsert_docket_meta(1, {"docket_number": "x", "court_id": "dcd"})
+        _store_entry(store, 1, 2, "NOTICE of filing by USA", "2026-01-05")
+        row = _met_deadline(
+            store,
+            "c",
+            "k",
+            due="2026-01-06T21:00:00+00:00",
+            tz="America/New_York",
+            docket_id=1,
+            sources=[2],
+            filed_entry_ids=[2],
+        )
+        assert [
+            e["id"] for e in summary._deadline_filings(store, [row], [1], [])[1]
+        ] == [2]
+
+    def test_first_seen_copy_with_text_is_kept(self, store):
+        for did in (1, 2):
+            store.upsert_docket_meta(
+                did, {"docket_number": "1:25-cr-307", "court_id": "vaed"}
+            )
+        _store_entry(store, 1, 1, "ORDER", "2026-09-01")
+        _store_entry(
+            store,
+            1,
+            10,
+            "OPPOSITION by USA",
+            "2026-09-30",
+            number=186,
+            docs=[_rd(5, plain_text="FIRST COPY TEXT")],
+        )
+        _store_entry(
+            store, 2, 20, "OPPOSITION by USA", "2026-09-30", number=186, docs=[_rd(6)]
+        )
+        row = _met_deadline(
+            store,
+            "us-v-akhter",
+            "govt-response",
+            due="2026-09-30T20:00:00+00:00",
+            tz="America/New_York",
+            docket_id=1,
+            sources=[1, 10, 20],
+            filed_entry_ids=[10, 20],
+        )
+        assert [
+            e["id"] for e in summary._deadline_filings(store, [row], [1, 2], [])[1]
+        ] == [10]
+
+    def test_sibling_copies_of_one_filing_collapse_to_one(self, store):
+        # us-v-akhter shape: the same PACER entry stored under two
+        # CourtListener ids on sibling dockets of one group. The copy whose
+        # stored plain_text is filled in wins.
+        for did in (1, 2):
+            store.upsert_docket_meta(
+                did, {"docket_number": "1:25-cr-307", "court_id": "vaed"}
+            )
+        _store_entry(store, 1, 1, "ORDER", "2026-09-01")
+        _store_entry(
+            store, 1, 10, "OPPOSITION by USA", "2026-09-30", number=186, docs=[_rd(5)]
+        )
+        _store_entry(
+            store,
+            2,
+            20,
+            "OPPOSITION by USA",
+            "2026-09-30",
+            number=186,
+            docs=[_rd(6, plain_text="OPPOSITION TEXT")],
+        )
+        row = _met_deadline(
+            store,
+            "us-v-akhter",
+            "govt-response",
+            due="2026-09-30T20:00:00+00:00",
+            tz="America/New_York",
+            docket_id=1,
+            sources=[1, 10, 20],
+            filed_entry_ids=[10, 20],
+        )
+        _, entries = summary._deadline_filings(store, [row], [1, 2], [])
+        assert [e["id"] for e in entries] == [20]
+
+    def test_one_filing_meeting_two_deadlines_is_one_document(self, store, patch_pdf):
+        store.upsert_docket_meta(1, {"docket_number": "x", "court_id": "dcd"})
+        _store_entry(store, 1, 1, "ORDER", "2026-01-01")
+        _store_entry(store, 1, 2, "JOINT BRIEF", "2026-01-05", docs=[_rd(2002)])
+        rows = [
+            _met_deadline(
+                store,
+                "c",
+                key,
+                due="2026-01-06T21:00:00+00:00",
+                tz="America/New_York",
+                docket_id=1,
+                sources=[1, 2],
+                filed_entry_ids=[2],
+            )
+            for key in ("a", "b")
+        ]
+        patch_pdf["texts"] = {2002: "JOINT BRIEF BODY"}
+        _, entries = summary._deadline_filings(store, rows, [1], [])
+        (doc,) = summary._filing_documents(entries, [], allow_ocr=False)
+        assert sorted(doc["deadline_keys"]) == ["a", "b"]
+        assert len(doc["deadline_titles"]) == 2
+
+    def test_filing_documents_drop_duplicate_text_and_cut_to_budget(
+        self, store, patch_pdf
+    ):
+        store.upsert_docket_meta(1, {"docket_number": "x", "court_id": "dcd"})
+        _store_entry(store, 1, 2, "BRIEF", "2026-01-05", docs=[_rd(2002)])
+        _store_entry(
+            store, 1, 3, "REPLY", "2026-01-05", docs=[_rd(3003, plain_text="stored")]
+        )
+        same = "The same document body, extracted twice. " * 4
+        patch_pdf["texts"] = {2002: same, 3003: "y" * 20_000}
+        entries = store.get_entries_with_documents_by_ids([1], [2, 3])
+        docs = summary._filing_documents(
+            entries, [{"entry_id": 99, "text": same.upper()}], allow_ocr=False
+        )
+        assert [d["entry_id"] for d in docs] == [3]
+        assert len(docs[0]["text"]) == summary.llm.FILING_CHAR_BUDGET
+        assert docs[0]["stored_plain_text_empty"] is False
+        assert summary._filing_documents([], [], allow_ocr=False) == []
+
+    def test_filing_alone_does_not_make_a_docket_summarizable(
+        self, store, patch_pdf, patch_llm
+    ):
+        # No primary document: the refusal is written without an LLM call,
+        # even though a met deadline has a readable filing.
+        store.upsert_docket_meta(
+            1, {"docket_number": "x", "court_id": "dcd", "case_name": "X"}
+        )
+        _store_entry(store, 1, 1, "ORDER", "2026-01-01")
+        _store_entry(
+            store, 1, 2, "STATUS REPORT by USA", "2026-01-05", docs=[_rd(2002)]
+        )
+        patch_pdf["texts"] = {2002: "STATUS REPORT BODY"}
+        _met_deadline(
+            store,
+            "c",
+            "k",
+            due="2026-01-06T21:00:00+00:00",
+            tz="America/New_York",
+            docket_id=1,
+            sources=[1, 2],
+            filed_entry_ids=[2],
+        )
+        case = _Case(case_id="c", name="X", dockets=[1], calendar="x")
+        out = summarize_docket(
+            cl=_FakeCourtListener({}), store=store, case=case, docket_id=1
+        )
+        assert out is not None
+        assert out["summary"] == summary.llm.SUMMARY_INSUFFICIENT_DOCUMENTS
+        assert patch_llm == []
+        assert 2 not in out["source_entry_ids"]
+
+    def test_filed_on_date_passes_the_grounding_guard(self):
+        # A date only the scaffold's filed_on carries is grounded; without
+        # it the same prose would be flagged and stripped.
+        known = summary._grounding_dates(
+            {
+                "deadlines": [
+                    {
+                        "due_at_utc": "2026-07-24T20:00:00+00:00",
+                        "filed_on": "2026-07-22",
+                    }
+                ]
+            }
+        )
+        assert "2026-07-22" in known
+        text = "Respondents filed their brief on July 22, 2026."
+        assert summary._audit_summary_grounding(text, known_dates=known) == []
+        assert summary._audit_summary_grounding(text, known_dates={"2026-07-24"}) == [
+            "ungrounded date: 'July 22, 2026'"
+        ]
+        assert "2026-01-05" in summary._grounding_dates(
+            {"filing_documents": [{"date_filed": "2026-01-05"}]}
+        )
+
+    def test_filing_tokens_come_after_extra_documents(
+        self, store, patch_pdf, monkeypatch
+    ):
+        self._seed_cadc(store, patch_pdf, filed_entry_ids=[486117661])
+        # A pending row on the same docket gets no filing token.
+        store.upsert_deadline(
+            {
+                "case_id": "anthropic-v-dow",
+                "deadline_key": "pending-reply",
+                "title": "Reply",
+                "due_at_utc": "2026-12-18T21:00:00+00:00",
+                "timezone": "America/New_York",
+                "status": "pending",
+                "docket_id": self.DKT,
+                "source_entry_ids": [484261736],
+            }
+        )
+        monkeypatch.setattr(
+            summary,
+            "_fetch_extra_documents",
+            lambda case, ids, *, allow_ocr: [
+                {
+                    "source_url": "https://example.org/extra.pdf",
+                    "operator_note": "note",
+                    "text": "EXTRA BODY",
+                }
+            ],
+        )
+        calls: list[dict[str, Any]] = []
+
+        def _fake(**kwargs):
+            calls.append(kwargs)
+            return ("Summary.", "fake/model")
+
+        monkeypatch.setattr(summary.llm, "generate_docket_summary", _fake)
+        summarize_docket(
+            cl=_FakeCourtListener({}),
+            store=store,
+            case=self._case(),
+            docket_id=self.DKT,
+        )
+        call = calls[0]
+        assert [d["ref"] for d in call["primary_documents"]] == ["D1"]
+        assert [d["ref"] for d in call["disposition_documents"]] == ["D2"]
+        assert [d["ref"] for d in call["extra_documents"]] == ["D3"]
+        assert [d["ref"] for d in call["filing_documents"]] == ["D4"]
+        (dl,) = [d for d in call["deadlines"] if d["deadline_key"] == _CADC_KEY]
+        assert dl["filing_refs"] == ["D4"]
+        (pending,) = [
+            d for d in call["deadlines"] if d["deadline_key"] == "pending-reply"
+        ]
+        assert "filing_refs" not in pending and "filed_on" not in pending
+
+    def test_filing_text_joins_citation_corpus_only_when_stored_text_empty(
+        self, store, patch_pdf, monkeypatch
+    ):
+        self._seed_cadc(store, patch_pdf, filed_entry_ids=[486117661])
+        seen: dict[str, Any] = {}
+        real = summary._case_citation_corpus
+
+        def _spy(*args, **kwargs):
+            seen["extra_texts"] = list(kwargs.get("extra_texts") or [])
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(summary, "_case_citation_corpus", _spy)
+        monkeypatch.setattr(
+            summary.llm, "generate_docket_summary", lambda **kw: ("S.", "m")
+        )
+        summarize_docket(
+            cl=_FakeCourtListener({}),
+            store=store,
+            case=self._case(),
+            docket_id=self.DKT,
+        )
+        assert len(seen["extra_texts"]) == 1
+        assert seen["extra_texts"][0].startswith("RESPONDENTS' RESPONSE")
+        assert "extra" in real(store, [self.DKT], extra_texts=["extra"])
+
+
+class TestCourtIssuedAndDueDate:
+    @pytest.mark.parametrize(
+        "head",
+        [
+            _CADC_SOURCES[481660852][1],
+            _CADC_SOURCES[482582801][1],
+            "PER CURIAM JUDGMENT [2194982] filed that the petitions be denied",
+            "Minute Order for proceedings held before Magistrate Judge Eduardo I. Sanchez",
+            "ORDER TO CONTINUE - Ends of Justice as to Matthew Isaac Knoot",
+            "Minute Entry for proceedings held before Judge Marilyn L. Huff",
+            "Electronic Clerk's Notes for proceedings held before Judge X",
+            "PAPERLESS ORDER granting motion",
+        ],
+    )
+    def test_court_issued_heads(self, head):
+        assert summary._is_court_issued({"description": head}) is True
+
+    @pytest.mark.parametrize(
+        "head",
+        [
+            _CADC_RESPONSE,
+            "In Limine MOTION for Order General, In Limine MOTION to Exclude",
+            "Opposition to Motion by USA as to Muneeb Akhter",
+            "ENTERED IN ERROR.....SENTENCING MEMORANDUM by CHRISTINA CHAPMAN",
+            "**LOCKED PER FILER REQUEST** SENTENCING MEMORANDUM by Linwei Ding",
+            "MEMORANDUM In Opposition by USA as to Linwei Ding",
+        ],
+    )
+    def test_party_filing_heads(self, head):
+        assert summary._is_court_issued({"description": head}) is False
+
+    def test_empty_description_falls_back_to_document_description(self):
+        entry = {"description": "", "recap_documents": [{"description": "Order"}]}
+        assert summary._is_court_issued(entry) is True
+
+    def test_due_local_date_edges(self):
+        assert summary._due_local_date({"due_at_utc": None}) is None
+        assert summary._due_local_date({"due_at_utc": "not a date"}) is None
+        assert (
+            summary._due_local_date(
+                {"due_at_utc": "2026-11-19T03:00:00", "timezone": None}
+            )
+            == "2026-11-19"
+        )
+        assert (
+            summary._due_local_date(
+                {"due_at_utc": "2026-11-19T03:00:00+00:00", "timezone": "Not/AZone"}
+            )
+            == "2026-11-19"
+        )
+
+    def test_filing_timing_without_dates(self):
+        dl = {"due_at_utc": "2026-01-06T21:00:00+00:00", "timezone": "UTC"}
+        assert (
+            summary._filing_timing(
+                {"due_at_utc": None}, {"date_filed": "2026-01-01"}, None
+            )
+            is None
+        )
+        assert summary._filing_timing(dl, {"date_filed": None}, None) is None
+        assert summary._filing_timing(dl, {"date_filed": "2026-13-40"}, None) is None
+        assert (
+            summary._filing_timing(dl, {"date_filed": "2026-01-06"}, None) == "on_time"
+        )
+
+    def test_legacy_candidate_malformed_source(self):
+        assert summary._legacy_filing_candidate({"source_entry_ids": [1, "x"]}) is None
+
+
+class TestPartyMatching:
+    def test_caption_without_v_cannot_be_split(self):
+        assert summary._caption_sides("In re Grand Jury") is None
+        assert (
+            summary._legacy_filer_matches(
+                {"deadline_key": "govt-x"}, {"description": "BRIEF by USA"}, None
+            )
+            is False
+        )
+
+    def test_respondents_resolve_to_the_government_side(self):
+        sides = must(
+            summary._caption_sides("Anthropic PBC v. United States Department of War")
+        )
+        assert sides["gov"] == "B"
+        assert summary._filer_party({"description": _CADC_RESPONSE}, sides) == (
+            "gov",
+            "B",
+        )
+
+    def test_earliest_by_names_the_filer(self):
+        sides = must(summary._caption_sides("United States v. Ding"))
+        entry = {
+            "description": "RESPONSE by Linwei Ding 449 Sentencing Memorandum "
+            "filed by USA (Fondo, Grant)"
+        }
+        assert summary._filer_party(entry, sides) == (None, "B")
+
+    @pytest.mark.parametrize(
+        "caption,description",
+        [
+            # A role word for side B naming the United States (side A).
+            ("United States v. Doe", "BRIEF by Defendant United States of America"),
+            # us-v-ding entry 443139104 (verbatim): the defendant's own
+            # statement, which names the government's motion.
+            (
+                "United States v. Ding",
+                "Statement by Linwei Ding of Non-Opposition to the United States' "
+                "Motion to Vacate Daubert Hearing as to Google Witness Mark S. "
+                "Lohmeyer (Dkt. No. 215) (Fondo, Grant) (Filed on 11/4/2025)",
+            ),
+            # A joint filing by both sides.
+            ("United States v. Akhter", "STIPULATION by USA, Muneeb Akhter"),
+        ],
+    )
+    def test_conflicting_signals_leave_the_filer_unknown(self, caption, description):
+        sides = must(summary._caption_sides(caption))
+        assert summary._filer_party({"description": description}, sides) == (
+            None,
+            None,
+        )
+
+    def test_conflicting_filer_never_matches_a_government_deadline(self):
+        assert not summary._legacy_filer_matches(
+            {"deadline_key": "govt-response"},
+            {
+                "description": "Statement by Linwei Ding of Non-Opposition to the "
+                "United States' Motion to Vacate Daubert Hearing"
+            },
+            "United States v. Ding",
+        )
+
+    def test_usa_filer_on_a_caption_without_the_government(self):
+        sides = must(summary._caption_sides("Garciaguirre v. Samsung Electronics"))
+        assert summary._filer_party({"description": "BRIEF by USA"}, sides) == (
+            None,
+            None,
+        )
+
+    def test_amicus_deadline_needs_amicus_filer(self):
+        caption = "Anthropic PBC v. U.S. Department of War"
+        amicus = {"description": "Brief of Amici Curiae filed byFormer Officials."}
+        assert summary._legacy_filer_matches(
+            {"deadline_key": "amicus-briefs"}, amicus, caption
+        )
+        assert not summary._legacy_filer_matches(
+            {"deadline_key": "joint-status-report"}, amicus, caption
+        )
+
+    def test_joint_deadline_needs_a_joint_filing(self):
+        caption = "United States v. Doe"
+        dl = {"deadline_key": "joint-status-report"}
+        assert summary._legacy_filer_matches(
+            dl, {"description": "Joint STATUS REPORT by USA as to DOE"}, caption
+        )
+        assert not summary._legacy_filer_matches(
+            dl, {"description": "STATUS REPORT by USA as to DOE"}, caption
+        )
+
+    def test_appellant_matches_only_the_same_word(self):
+        caption = "United States v. Doe"
+        dl = {"deadline_key": "appellant-brief"}
+        assert summary._legacy_filer_matches(
+            dl, {"description": "BRIEF filed by Appellant John Doe"}, caption
+        )
+        assert not summary._legacy_filer_matches(
+            dl, {"description": "BRIEF filed by John Doe"}, caption
+        )
+
+    def test_no_filer_in_description(self):
+        sides = must(summary._caption_sides("United States v. Doe"))
+        assert summary._filer_party({"description": None}, sides) == (None, None)
+
+    def test_caption_comes_from_the_deadline_docket_else_the_filing_docket(self, store):
+        store.upsert_docket_meta(1, {"docket_number": "x", "court_id": "dcd"})
+        store.upsert_docket_meta(
+            2,
+            {
+                "docket_number": "x",
+                "court_id": "dcd",
+                "case_name": "United States v. Doe",
+            },
+        )
+        assert (
+            summary._caption_for(store, {"docket_id": 1}, {"docket_id": 2})
+            == "United States v. Doe"
+        )
+        assert (
+            summary._caption_for(store, {"docket_id": None}, {"docket_id": 1}) is None
+        )

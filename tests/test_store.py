@@ -1220,6 +1220,102 @@ class TestDeadlines:
         assert {d["deadline_key"] for d in out} == {"legacy", "uncached"}
 
 
+class TestDeadlineFiledEntryIds:
+    """``deadlines.filed_entry_ids`` records the entries that met a deadline
+    (MARK_FILED) so the summary can read and link the filing — the D.C. Cir.
+    26-1049 regression, where the response that met a deadline never reached
+    the summary model."""
+
+    def test_survives_write_and_read(self, store: Store):
+        store.upsert_deadline(
+            _deadline(status="met", filed_entry_ids=[486117661], source_entry_ids=[1])
+        )
+        d = must(store.get_deadline("anthropic-v-dow", "govt-response-mtd"))
+        assert d["filed_entry_ids"] == [486117661]
+        assert store.get_deadlines("anthropic-v-dow")[0]["filed_entry_ids"] == [
+            486117661
+        ]
+
+    def test_unrecorded_row_reads_none_not_empty_list(self, store: Store):
+        # NULL (nothing recorded) must stay distinguishable from [] so the
+        # summary knows when to use its fallback.
+        store.upsert_deadline(_deadline())
+        d = must(store.get_deadline("anthropic-v-dow", "govt-response-mtd"))
+        assert d["filed_entry_ids"] is None
+        store.upsert_deadline(_deadline(filed_entry_ids=[]))
+        d = must(store.get_deadline("anthropic-v-dow", "govt-response-mtd"))
+        assert d["filed_entry_ids"] == []
+
+    def test_upsert_without_the_field_keeps_the_stored_value(self, store: Store):
+        # A drift-heal rename, a title heal, or a reschedule that builds its
+        # row without filed_entry_ids must not erase the recorded filing.
+        store.upsert_deadline(_deadline(status="met", filed_entry_ids=[42]))
+        row = _deadline(status="met", title="Retitled")
+        assert "filed_entry_ids" not in row
+        store.upsert_deadline(row)
+        store.upsert_deadline(_deadline(status="met", filed_entry_ids=None))
+        d = must(store.get_deadline("anthropic-v-dow", "govt-response-mtd"))
+        assert d["filed_entry_ids"] == [42]
+        assert d["title"] == "Govt response to MTD"
+
+    def test_is_deadline_filing_entry(self, store: Store):
+        store.upsert_deadline(
+            _deadline(key="met-major", status="met", filed_entry_ids=[7])
+        )
+        store.upsert_deadline(
+            _deadline(
+                key="met-minor", status="met", significance="minor", filed_entry_ids=[8]
+            )
+        )
+        store.upsert_deadline(_deadline(key="pending", filed_entry_ids=[9]))
+        store.upsert_deadline(
+            _deadline(key="legacy", status="met", source_entry_ids=[1, 10])
+        )
+        assert store.is_deadline_filing_entry("anthropic-v-dow", 7) is True
+        # minor, not met, and an unrecorded (legacy) row's last source: no.
+        assert store.is_deadline_filing_entry("anthropic-v-dow", 8) is False
+        assert store.is_deadline_filing_entry("anthropic-v-dow", 9) is False
+        assert store.is_deadline_filing_entry("anthropic-v-dow", 10) is False
+        assert store.is_deadline_filing_entry("other-case", 7) is False
+
+
+class TestEntriesWithDocumentsByIds:
+    def test_returns_documents_for_group_dockets_only(self, store: Store):
+        doc = {"id": 900, "description": "Response", "plain_text": None}
+        store.mark_entry(
+            1,
+            10,
+            "2026-11-18",
+            "fp",
+            date_filed="2026-11-18",
+            entry_number=5,
+            description="RESPONSE to petition",
+            recap_documents=[doc],
+        )
+        store.mark_entry(2, 11, "2026-11-18", "fp", date_filed="2026-11-18")
+        store.mark_entry(3, 12, "2026-11-18", "fp", description="other court")
+        out = store.get_entries_with_documents_by_ids([1, 2], [10, 11, 12, 99])
+        by_id = {e["id"]: e for e in out}
+        assert set(by_id) == {10, 11}
+        assert by_id[10]["recap_documents"][0]["id"] == 900
+        assert by_id[10]["docket_id"] == 1
+        assert by_id[10]["entry_number"] == 5
+        # A stub keeps its date and comes back with no documents.
+        assert by_id[11]["description"] is None
+        assert by_id[11]["recap_documents"] == []
+        assert by_id[11]["date_filed"] == "2026-11-18"
+
+    def test_empty_inputs_and_malformed_json(self, store: Store):
+        assert store.get_entries_with_documents_by_ids([], [1]) == []
+        assert store.get_entries_with_documents_by_ids([1], []) == []
+        store.mark_entry(1, 10, "d", "fp", description="X", recap_documents=[])
+        store.conn.execute(
+            "UPDATE entries SET recap_documents='not json' WHERE entry_id=10"
+        )
+        out = store.get_entries_with_documents_by_ids([1], [10])
+        assert out[0]["recap_documents"] == []
+
+
 class TestWebhookIdempotency:
     def test_unseen_returns_false(self, store: Store):
         assert not store.webhook_seen("uuid-1")
@@ -1758,6 +1854,24 @@ class TestSummaryStalePostureChange:
         store.upsert_deadline(_deadline(notes="clarified", source_entry_ids=[1, 9]))
         assert store.is_summary_stale("anthropic-v-dow", self.DKT, self.COURT) is False
 
+    def test_new_filing_on_already_met_row_flags_stale(self, store: Store):
+        # The second side's brief lands under a deadline that is already
+        # met: status and date don't change, but the summary now has a new
+        # filing to read and link.
+        self._cache_docket(store, self.DLID)
+        store.upsert_deadline(_deadline(status="met", filed_entry_ids=[5]))
+        self._seed_summary(store, "anthropic-v-dow")
+        store.upsert_deadline(_deadline(status="met", filed_entry_ids=[5, 6]))
+        assert store.is_summary_stale("anthropic-v-dow", self.DKT, self.COURT) is True
+
+    def test_unchanged_filings_on_met_row_do_not_flag_stale(self, store: Store):
+        self._cache_docket(store, self.DLID)
+        store.upsert_deadline(_deadline(status="met", filed_entry_ids=[5, 6]))
+        self._seed_summary(store, "anthropic-v-dow")
+        store.upsert_deadline(_deadline(status="met", filed_entry_ids=[6, 5]))
+        store.upsert_deadline(_deadline(status="met"))  # field absent: kept
+        assert store.is_summary_stale("anthropic-v-dow", self.DKT, self.COURT) is False
+
     def test_deadline_incoming_null_docket_resolves_via_prior_row(self, store: Store):
         # Mirror of the hearing case: a sibling-docket CANCEL_HEARING passes
         # docket_id=None; the flip resolves the docket via the prior row.
@@ -1769,6 +1883,51 @@ class TestSummaryStalePostureChange:
 
 
 class TestSchemaMigration:
+    def test_old_deadlines_table_gets_filed_entry_ids(self, tmp_path):
+        # A store from before the column existed: the migration adds it, the
+        # existing row reads as "nothing recorded" (None), and new writes
+        # can record a filing.
+        path = tmp_path / "old_deadlines.sqlite"
+        c = sqlite3.connect(path)
+        c.executescript("""
+            CREATE TABLE deadlines (
+                case_id TEXT NOT NULL,
+                deadline_key TEXT NOT NULL,
+                title TEXT NOT NULL,
+                due_at_utc TEXT,
+                timezone TEXT NOT NULL,
+                notes TEXT,
+                status TEXT NOT NULL,
+                significance TEXT,
+                deadline_type TEXT,
+                gcal_event_id TEXT,
+                docket_id INTEGER,
+                source_entry_ids TEXT NOT NULL,
+                last_updated TEXT NOT NULL,
+                PRIMARY KEY (case_id, deadline_key)
+            );
+            INSERT INTO deadlines VALUES (
+                'anthropic-v-dow', 'old-row', 'Old', '2026-11-18T21:00:00+00:00',
+                'America/New_York', NULL, 'met', 'major', 'response', NULL,
+                72380208, '[1, 2]', '2026-11-18'
+            );
+        """)
+        c.commit()
+        c.close()
+
+        s = Store(path)
+        cols = {row["name"] for row in s.conn.execute("PRAGMA table_info(deadlines)")}
+        assert "filed_entry_ids" in cols
+        assert (
+            must(s.get_deadline("anthropic-v-dow", "old-row"))["filed_entry_ids"]
+            is None
+        )
+        s.upsert_deadline(_deadline(key="old-row", status="met", filed_entry_ids=[2]))
+        assert must(s.get_deadline("anthropic-v-dow", "old-row"))[
+            "filed_entry_ids"
+        ] == [2]
+        s.close()
+
     def test_old_db_gets_new_columns_added(self, tmp_path):
         # Simulate a pre-migration DB by creating a minimal schema by hand.
         path = tmp_path / "old.sqlite"

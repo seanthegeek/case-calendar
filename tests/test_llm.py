@@ -2108,6 +2108,195 @@ class TestBuildSummaryUserMessage:
         )
         assert "Some operator-added side note" not in msg
 
+    def test_met_deadline_renders_filed_on_and_filing_token(self):
+        # A met row whose filing is known carries the filing date and the
+        # filing document's token, and the filing renders in its own section
+        # AFTER the extra documents, its header naming the deadline it met.
+        msg = llm._build_summary_user_message(
+            case_name="Anthropic v. DOW",
+            aggregation_note=None,
+            docket={"docket_number": "26-1049", "court_id": "cadc"},
+            primary_documents=[],
+            disposition_documents=[],
+            hearings=[],
+            deadlines=[
+                {
+                    "title": "Respondents' response to petition for panel rehearing",
+                    "status": "met",
+                    "due_at_utc": "2026-11-18T21:00:00+00:00",
+                    "deadline_type": "response",
+                    "filed_on": "2026-11-18",
+                    "filing_refs": ["D3"],
+                }
+            ],
+            extra_documents=[
+                {
+                    "ref": "D2",
+                    "source_url": "https://example.org/x.pdf",
+                    "operator_note": "an operator note",
+                    "text": "EXTRA TEXT",
+                }
+            ],
+            filing_documents=[
+                {
+                    "ref": "D3",
+                    "entry_number": 1208909414,
+                    "description": "RESPONSE [2204024] to petition for rehearing",
+                    "date_filed": "2026-11-18",
+                    "deadline_titles": [
+                        "Respondents' response to petition for panel rehearing"
+                    ],
+                    "text": "RESPONSE BODY " + "x" * 50,
+                }
+            ],
+            primary_char_budget=100,
+            disposition_char_budget=100,
+            filing_char_budget=20,
+        )
+        assert (
+            "status=met due_at_utc=2026-11-18T21:00:00+00:00 "
+            "deadline_type='response' filed_on=2026-11-18 filing=[D3]"
+        ) in msg
+        section = "FILINGS THAT MET A DEADLINE (context and link targets only):"
+        assert section in msg
+        assert msg.index("EXTRA TEXT") < msg.index(section)
+        assert (
+            "--- [D3] entry #1208909414 (RESPONSE [2204024] to petition for "
+            "rehearing), filed 2026-11-18, met deadline \"Respondents' response "
+            'to petition for panel rehearing" ---'
+        ) in msg
+        # The per-filing budget applies.
+        assert "RESPONSE BODY xxxxxx\n[...truncated...]" in msg
+
+    def test_late_filing_header_has_no_date_and_row_no_filed_on(self):
+        # A filing docketed after its due date reaches the model without a
+        # date (the pipeline clears date_filed and stamps no filed_on), so
+        # neither the row nor the header offers one to repeat.
+        msg = llm._build_summary_user_message(
+            case_name="X",
+            aggregation_note=None,
+            docket={"docket_number": "x", "court_id": "x"},
+            primary_documents=[],
+            disposition_documents=[],
+            hearings=[],
+            deadlines=[
+                {
+                    "title": "Respondent supplemental brief",
+                    "status": "met",
+                    "due_at_utc": "2026-07-24T20:00:00+00:00",
+                    "deadline_type": "brief",
+                    "filing_refs": ["D1"],
+                }
+            ],
+            filing_documents=[
+                {
+                    "ref": "D1",
+                    "entry_number": 7,
+                    "description": "RESPONDENT SUPPLEMENTAL BRIEF",
+                    "date_filed": None,
+                    "deadline_titles": ["Respondent supplemental brief"],
+                    "text": "BRIEF BODY",
+                }
+            ],
+            primary_char_budget=100,
+            disposition_char_budget=100,
+        )
+        assert "filed_on=" not in msg
+        assert "filing=[D1]" in msg
+        assert (
+            "--- [D1] entry #7 (RESPONDENT SUPPLEMENTAL BRIEF), met deadline "
+            "'Respondent supplemental brief' ---"
+        ) in msg
+
+    def test_withheld_date_is_not_leaked_by_the_header_description(self):
+        # us-v-chapman joint-status-report: docketed 08/30 against an 08/27
+        # deadline, so the date is withheld — the clerk's "(Entered:
+        # 08/30/2024)" must not carry it into the prompt instead.
+        msg = llm._build_summary_user_message(
+            case_name="X",
+            aggregation_note=None,
+            docket={"docket_number": "x", "court_id": "x"},
+            primary_documents=[],
+            disposition_documents=[],
+            hearings=[],
+            deadlines=[],
+            filing_documents=[
+                {
+                    "ref": "D1",
+                    "entry_number": 40,
+                    "description": "Joint STATUS REPORT by USA as to CHRISTINA "
+                    "CHAPMAN, JOHN DOE 1, JOHN DOE 2, JOHN DOE 3 (Seifert, Karen) "
+                    "(Entered: 08/30/2024)",
+                    "date_filed": None,
+                    "deadline_titles": ["Joint Status Report"],
+                    "text": "REPORT BODY",
+                },
+                {
+                    "ref": "D2",
+                    "entry_number": 41,
+                    "description": "BRIEF [2185129] [Service Date: 07/24/2026 ] "
+                    "due July 24, 2026, docketed 2026-07-27",
+                    "date_filed": None,
+                    "text": "BRIEF BODY",
+                },
+            ],
+            primary_char_budget=100,
+            disposition_char_budget=100,
+        )
+        assert (
+            "--- [D1] entry #40 (Joint STATUS REPORT by USA as to CHRISTINA "
+            "CHAPMAN, JOHN DOE 1, JOHN DOE 2, JOHN DOE 3 (Seifert, Karen)), met "
+            "deadline 'Joint Status Report' ---"
+        ) in msg
+        for date in ("08/30/2024", "07/24/2026", "July 24, 2026", "2026-07-27"):
+            assert date not in msg
+        # With a date shown, the description is left as docketed.
+        shown = llm._build_summary_user_message(
+            case_name="X",
+            aggregation_note=None,
+            docket={"docket_number": "x", "court_id": "x"},
+            primary_documents=[],
+            disposition_documents=[],
+            hearings=[],
+            deadlines=[],
+            filing_documents=[
+                {
+                    "ref": "D1",
+                    "entry_number": 40,
+                    "description": "STATUS REPORT (Entered: 08/26/2024)",
+                    "date_filed": "2024-08-26",
+                    "text": "REPORT BODY",
+                }
+            ],
+            primary_char_budget=100,
+            disposition_char_budget=100,
+        )
+        assert "(STATUS REPORT (Entered: 08/26/2024)), filed 2024-08-26 ---" in shown
+
+    def test_no_filings_section_without_filing_documents(self):
+        msg = llm._build_summary_user_message(
+            case_name="X",
+            aggregation_note=None,
+            docket={"docket_number": "x", "court_id": "x"},
+            primary_documents=[],
+            disposition_documents=[],
+            hearings=[],
+            deadlines=[],
+            primary_char_budget=100,
+            disposition_char_budget=100,
+        )
+        assert "FILINGS THAT MET A DEADLINE" not in msg
+
+    def test_filings_paragraph_says_party_submission_not_ruling(self):
+        import re
+
+        p = re.sub(r"\s+", " ", llm.SUMMARY_SYSTEM_PROMPT)
+        assert 'An optional "FILINGS THAT MET A DEADLINE" section' in p
+        assert "NOT a ruling" in p
+        assert "Never present its arguments or factual assertions as findings" in p
+        assert "plainly not the filing its deadline called for" in p
+        assert "ignore it" in p
+
     def test_omits_aggregation_note_when_unset(self):
         msg = llm._build_summary_user_message(
             case_name="X",
@@ -3104,7 +3293,30 @@ class TestSummaryPromptDeadlineTense:
         p = self._normalized()
         assert 'Never put "filed" and "due" in the same clause' in p
         assert '- BAD: "both sides filed supplemental briefs due June 4, 2026"' in p
-        assert '- GOOD: "both sides filed supplemental briefs by June 4, 2026"' in p
+        assert (
+            '- GOOD (no ``filed_on``): "both sides filed supplemental briefs '
+            'by June 4, 2026"'
+        ) in p
+
+    def test_met_row_with_filed_on_says_on_and_links_the_filing(self):
+        # The D.C. Cir. 26-1049 regression: "respondents filed their response
+        # by November 18, 2026" for a response filed ON November 18. A met
+        # row that shows filed_on gets "on <date>" and a link to its filing.
+        p = self._normalized()
+        assert (
+            '- GOOD (row shows ``filed_on``): "respondents [filed their '
+            'response](doc:D5) on November 18, 2026"'
+        ) in p
+        assert "link the filing phrase to it" in p
+        assert "Never state a filing date the row does not give." in p
+
+    def test_filed_on_good_example_is_link_widener_stable(self):
+        from case_calendar import summary
+
+        good = (
+            "respondents [filed their response](https://ia/x.pdf) on November 18, 2026"
+        )
+        assert summary._widen_single_word_links(good) == good
 
     def test_tenseless_due_phrase_is_bad(self):
         p = self._normalized()
@@ -3116,6 +3328,7 @@ class TestSummaryPromptDeadlineTense:
 
         for good in (
             "both sides filed supplemental briefs by June 4, 2026",
+            "respondents filed their response on November 18, 2026",
             "a reply brief was due June 12, 2026",
         ):
             assert summary._audit_summary_text(good) == []
@@ -4101,6 +4314,13 @@ class TestVerifyPromptConsolidation:
         p = llm.VERIFY_SYSTEM_PROMPT
         assert "DEADLINE-ONLY action (DO NOT emit for hearing candidates)" in p
         assert '"type": "MARK_FILED"' in p
+
+    def test_mark_filed_asks_for_the_filing_entry_id(self):
+        # The verify pass names the entry that IS the filing, so sync can
+        # record it in deadlines.filed_entry_ids for the summary to link.
+        p = llm.VERIFY_SYSTEM_PROMPT
+        assert '{"type": "MARK_FILED", "entry_id": <eid>, "reason": "..."}' in p
+        assert "never an id you were not" in p
 
     def test_delete_hallucination_rule_requires_source_entry_in_context(self):
         # The new prompt-side rule complements the deterministic guard

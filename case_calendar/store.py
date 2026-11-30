@@ -163,6 +163,7 @@ CREATE TABLE IF NOT EXISTS deadlines (
     m365_event_id TEXT,
     docket_id INTEGER,            -- docket whose entry most recently updated this row
     source_entry_ids TEXT NOT NULL, -- JSON list of entry IDs
+    filed_entry_ids TEXT,         -- JSON list of the entry IDs recorded as the filing(s) that met the deadline; NULL = nothing recorded (rows written before the column existed)
     last_updated TEXT NOT NULL,
     PRIMARY KEY (case_id, deadline_key)
 );
@@ -339,6 +340,12 @@ class Store:
             ("deadlines", "m365_event_id", "TEXT"),
             ("hearings", "audit_notes", "TEXT"),
             ("deadlines", "audit_notes", "TEXT"),
+            # The docket entries recorded as the filing that met a deadline
+            # (MARK_FILED). NULL on every row written before the column
+            # existed — the summary pipeline falls back to inferring the
+            # filing from source_entry_ids for those (see
+            # summary._legacy_filing_candidate).
+            ("deadlines", "filed_entry_ids", "TEXT"),
             ("case_summaries", "stale", "INTEGER NOT NULL DEFAULT 0"),
             ("case_summaries", "stale_since", "TEXT"),
             # Which version of the summary-relevance rules this docket's
@@ -1017,6 +1024,46 @@ class Store:
         ).fetchall()
         return [dict(r) for r in rows]
 
+    def get_entries_with_documents_by_ids(
+        self, docket_ids: Iterable[int], entry_ids: Iterable[int]
+    ) -> list[dict[str, Any]]:
+        """Return stored entries (with their ``recap_documents``) for the
+        given CourtListener entry ids, limited to ``docket_ids``.
+
+        Same CourtListener-like shape as :meth:`get_entries_with_body` (the
+        entry id under ``id``, ``recap_documents`` decoded to a list) so the
+        summary pipeline's text and link helpers accept the rows as-is.
+        Unlike :meth:`get_entries_by_ids` it carries ``recap_documents`` and
+        takes several dockets (a summary covers a whole docket group).
+        Stubs (NULL description) ARE returned, with empty documents: the
+        summary still needs a stub filing's date even when there's no
+        document to read. Used to fetch the filings that met a deadline.
+        """
+        dids = [int(d) for d in docket_ids]
+        ids = [int(i) for i in entry_ids]
+        if not dids or not ids:
+            return []
+        rows = self.conn.execute(
+            f"SELECT entry_id, docket_id, entry_number, date_filed, "
+            f"description, short_description, recap_documents "
+            f"FROM entries "
+            f"WHERE docket_id IN ({','.join('?' * len(dids))}) "
+            f"AND entry_id IN ({','.join('?' * len(ids))})",
+            [*dids, *ids],
+        ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            try:
+                d["recap_documents"] = (
+                    json.loads(d.get("recap_documents") or "[]") or []
+                )
+            except (TypeError, ValueError):
+                d["recap_documents"] = []
+            d["id"] = d.pop("entry_id")
+            out.append(d)
+        return out
+
     def get_entry_numbers(self, entry_ids: Iterable[int]) -> dict[int, int]:
         """Return ``entry_id -> entry_number`` for known entries.
 
@@ -1568,18 +1615,33 @@ class Store:
         # Mirror of upsert_hearing: read the prior row so a posture change
         # (new deadline / status change / reschedule) flags the summary
         # stale while a metadata-only re-save does not.
+        #
+        # ``filed_entry_ids`` follows the COALESCE rule: a caller that doesn't
+        # pass it (``None`` — the drift-heal rename, a title heal, a verify
+        # pass that couldn't name the filing) keeps the stored value, so
+        # nothing but an explicit list can erase the recorded filing.
         prior = self.conn.execute(
-            "SELECT status, due_at_utc, docket_id FROM deadlines "
+            "SELECT status, due_at_utc, docket_id, filed_entry_ids FROM deadlines "
             "WHERE case_id=? AND deadline_key=?",
             (d["case_id"], d["deadline_key"]),
         ).fetchone()
+        filed_ids = d.get("filed_entry_ids")
+        # A row that LEAVES met (an extension re-opens it, a cancellation)
+        # no longer has a filing that met it. Clear the record to [] —
+        # "nothing recorded", which also turns off the summary's legacy
+        # fallback — so a later MARK_FILED that can't name its filing
+        # doesn't inherit the old one and its old date.
+        # (Callers that copy the stored row — CANCEL_DEADLINE's dict(existing)
+        # — pass the old list back, so this applies whatever they pass.)
+        if prior is not None and prior["status"] == "met" and d["status"] != "met":
+            filed_ids = []
         self.conn.execute(
             """
             INSERT INTO deadlines
             (case_id, deadline_key, title, due_at_utc, timezone, notes, audit_notes,
              status, significance, deadline_type, gcal_event_id,
-             docket_id, source_entry_ids, last_updated)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             docket_id, source_entry_ids, filed_entry_ids, last_updated)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(case_id, deadline_key) DO UPDATE SET
               title=excluded.title,
               due_at_utc=excluded.due_at_utc,
@@ -1592,6 +1654,7 @@ class Store:
               gcal_event_id=COALESCE(excluded.gcal_event_id, deadlines.gcal_event_id),
               docket_id=COALESCE(excluded.docket_id, deadlines.docket_id),
               source_entry_ids=excluded.source_entry_ids,
+              filed_entry_ids=COALESCE(excluded.filed_entry_ids, deadlines.filed_entry_ids),
               last_updated=excluded.last_updated
             """,
             (
@@ -1608,13 +1671,25 @@ class Store:
                 d.get("gcal_event_id"),
                 d.get("docket_id"),
                 json.dumps(d.get("source_entry_ids", [])),
+                json.dumps(list(filed_ids)) if filed_ids is not None else None,
                 _now(),
             ),
+        )
+        # A new filing recorded on a row that is ALREADY met (the second
+        # side's brief landing under a joint deadline) changes what the
+        # summary can say and link, even though status and date stay put.
+        filings_changed = (
+            prior is not None
+            and d["status"] == "met"
+            and filed_ids is not None
+            and sorted(filed_ids)
+            != sorted(_decode_source_entry_ids(prior["filed_entry_ids"]))
         )
         if (
             prior is None
             or prior["status"] != d["status"]
             or prior["due_at_utc"] != d.get("due_at_utc")
+            or filings_changed
         ):
             docket_id = d.get("docket_id")
             if docket_id is None and prior is not None:
@@ -1640,7 +1715,46 @@ class Store:
     def _row_to_deadline(row: sqlite3.Row) -> dict[str, Any]:
         d = dict(row)
         d["source_entry_ids"] = _decode_source_entry_ids(d.get("source_entry_ids"))
+        # NULL stays None (nothing recorded — a row from before the column
+        # existed) so readers can tell it from an explicit empty list.
+        raw_filed = d.get("filed_entry_ids")
+        d["filed_entry_ids"] = (
+            None if raw_filed is None else _decode_source_entry_ids(raw_filed)
+        )
         return d
+
+    def is_deadline_filing_entry(
+        self,
+        case_id: str,
+        entry_id: int,
+        *,
+        docket_ids: Optional[Iterable[int]] = None,
+    ) -> bool:
+        """True when ``entry_id`` is a recorded filing (``filed_entry_ids``)
+        on one of the case's met, non-minor deadlines.
+
+        ``sync.process_entry`` uses it to flag the summary stale when such a
+        filing changes later (its PDF becomes available, say): the summary
+        links and reads that filing, so its document matters to the prose
+        even though the entry is neither a primary document nor a
+        disposition. Rows with nothing recorded never match — the legacy
+        fallback's inferred filing is not tracked here. ``docket_ids``
+        limits it to deadlines on those dockets (the entry's docket group).
+        """
+        rows = self.conn.execute(
+            "SELECT filed_entry_ids, docket_id FROM deadlines "
+            "WHERE case_id=? AND status='met' "
+            "AND COALESCE(significance, '') != 'minor' "
+            "AND filed_entry_ids IS NOT NULL",
+            (case_id,),
+        ).fetchall()
+        if docket_ids is not None:
+            wanted = {int(d) for d in docket_ids}
+            rows = [r for r in rows if r["docket_id"] in wanted]
+        target = int(entry_id)
+        return any(
+            target in _decode_source_entry_ids(r["filed_entry_ids"]) for r in rows
+        )
 
     # --- case summaries ---
 

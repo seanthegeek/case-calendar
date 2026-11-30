@@ -1803,6 +1803,19 @@ def heal_drifted_deadline_keys(
             )
             if apply:
                 base_row["source_entry_ids"] = merged_sources
+                # Fold the recorded filings the same way; both NULL stays
+                # NULL (None keeps the stored value through upsert's COALESCE).
+                if (
+                    base_row.get("filed_entry_ids") is not None
+                    or d.get("filed_entry_ids") is not None
+                ):
+                    merged_filed: list[Any] = list(
+                        base_row.get("filed_entry_ids") or []
+                    )
+                    for fid in d.get("filed_entry_ids") or []:
+                        if fid not in merged_filed:
+                            merged_filed.append(fid)
+                    base_row["filed_entry_ids"] = merged_filed
                 if better_title is not None:
                     base_row["title"] = better_title
                 base_row["audit_notes"] = _append_audit_line(
@@ -2035,13 +2048,35 @@ class CaseSyncer:
         # grouping design decision in AGENTS.md), and we want the next
         # refresh to regenerate the single pooled summary, not three
         # near-duplicates.
-        if summary_relevant:
+        # A recorded filing that met a deadline (filed_entry_ids) is read and
+        # linked by the summary too, so a later change to it — typically its
+        # PDF becoming available — needs a regeneration even though the
+        # entry is neither a primary document nor a disposition.
+        if summary_relevant or self._is_filing_for_this_group(case, docket_id, eid):
             meta = self.store.get_docket_meta(docket_id) or {}
             docket_number = meta.get("docket_number")
             court_id = meta.get("court_id")
             if docket_number and court_id:
                 self.store.mark_summary_stale(case.case_id, docket_number, court_id)
         return processed
+
+    def _is_filing_for_this_group(
+        self, case: CaseConfig, docket_id: int, entry_id: int
+    ) -> bool:
+        """True when ``entry_id`` is a recorded filing on a met, non-minor
+        deadline that belongs to THIS docket's group. The summary reads a
+        filing only from its own docket group (summary._deadline_filings),
+        so a filing recorded on another group's deadline (two dockets of one
+        case in the same court) is read by no summary, and flagging this
+        group would only cost a pointless regeneration."""
+        meta = self.store.get_docket_meta(docket_id) or {}
+        number, court = meta.get("docket_number"), meta.get("court_id")
+        group = (
+            self.store.get_docket_group_ids(number, court) if number and court else []
+        ) or [docket_id]
+        return self.store.is_deadline_filing_entry(
+            case.case_id, entry_id, docket_ids=group
+        )
 
     # --- placeholder reconcile (enrichment of webhook-delivered stubs) ---
 
@@ -3253,6 +3288,16 @@ class CaseSyncer:
             )
         elif atype == "MARK_FILED":
             merged["status"] = "met"
+            filed_eid = self._verify_filed_entry_id(
+                case.case_id, deadline, action, recent_entries or []
+            )
+            if filed_eid is not None:
+                filed = list(deadline.get("filed_entry_ids") or [])
+                if filed_eid not in filed:
+                    filed.append(filed_eid)
+                merged["filed_entry_ids"] = filed
+                if filed_eid not in sources:
+                    sources.append(filed_eid)
         elif atype == "RESCHEDULE_HEARING":
             local_date = action.get("local_date")
             if not local_date:
@@ -3292,6 +3337,45 @@ class CaseSyncer:
         merged["source_entry_ids"] = sources
         self.store.upsert_deadline(merged)
         return True
+
+    @staticmethod
+    def _verify_filed_entry_id(
+        case_id: str,
+        deadline: dict[str, Any],
+        action: dict[str, Any],
+        recent_entries: list[dict[str, Any]],
+    ) -> Optional[int]:
+        """The entry a verify-pass MARK_FILED names as the filing, or None.
+
+        Accepted only when it is one of the recent entries the model was
+        shown — the same "the model can only cite what it saw" check
+        :meth:`_delete_hallucination_allowed` applies. Only a real integer
+        or a string of digits counts as an id — not a boolean, and not a
+        float: ``json.loads`` turns ``1e999`` or ``Infinity`` into
+        ``float('inf')`` (``int()`` of it raises OverflowError) and
+        ``int(5.9)`` would silently become entry 5. A missing, malformed, or
+        unseen id records nothing (the deadline is still marked met) and
+        logs at INFO.
+        """
+        raw = action.get("entry_id")
+        eid: Optional[int] = None
+        if isinstance(raw, int) and not isinstance(raw, bool):
+            eid = raw
+        elif isinstance(raw, str) and raw.strip().isdigit():
+            eid = int(raw.strip())
+        shown = {e.get("entry_id") for e in recent_entries}
+        if eid is not None and eid in shown:
+            return eid
+        log.info(
+            "verify_deadline MARK_FILED without a usable entry_id (got %r; "
+            "must be one of the %d recent entries shown): case=%s key=%r — "
+            "marking met without recording the filing",
+            raw,
+            len(shown),
+            case_id,
+            deadline.get("deadline_key"),
+        )
+        return None
 
     def mark_passed_deadlines(self, case_ids: Iterable[str]) -> list[str]:
         """Run the past-due deadline sweep over several cases.
@@ -3948,10 +4032,26 @@ class CaseSyncer:
 
         if atype == "MARK_FILED":
             if existing:
+                # Record THIS entry as the filing that met the deadline, so
+                # the summary can read and link it (summary._deadline_filings).
+                # A second MARK_FILED on an already-met row (the other side's
+                # brief under a joint deadline) appends rather than replaces.
+                filed = list(existing.get("filed_entry_ids") or [])
+                if (
+                    existing.get("filed_entry_ids") is None
+                    and existing.get("status") == "met"
+                ):
+                    # A row met before filings were recorded: keep the filing
+                    # the summary's fallback already credits it with, so this
+                    # second filing doesn't silently replace the first.
+                    filed = summary_mod.accepted_legacy_filing_ids(self.store, existing)
+                if eid not in filed:
+                    filed.append(eid)
                 merged = dict(existing)
                 merged.update(
                     status="met",
                     source_entry_ids=prev_sources,
+                    filed_entry_ids=filed,
                     docket_id=sticky_docket_id,
                 )
                 self.store.upsert_deadline(merged)
