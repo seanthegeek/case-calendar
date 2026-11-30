@@ -2283,6 +2283,7 @@ class TestCmdPrune:
                 "entries": 0,
                 "hearings": 0,
                 "deadlines": 0,
+                "deadline_actions": 0,
                 "case_summaries": 0,
                 "dockets": 0,
             }

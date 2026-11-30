@@ -24,9 +24,10 @@ CourtListener's web UI is itself incomplete relative to the v4 API —
 freelawproject/courtlistener#7429 — which is why ground truth must come from the
 API text, not the page.)
 
-The model-output tables (hearings / deadlines / case_summaries — what the harness
-rebuilds per column) are cleared so the shared file is input-only: smaller, and it
-can't be opened to peek at what a model produced, which keeps the blind
+The model-output tables (hearings / deadlines / deadline_actions / case_summaries —
+what the harness rebuilds per column) are cleared so the shared file is
+input-only: smaller, and it can't be opened to peek at what a model produced,
+which keeps the blind
 ground-truth scoring honest. The ``.sqlite`` is committed via Git LFS (see
 ``.gitattributes``; fetch with ``git lfs pull``); the sibling
 ``benchmark-store.manifest.json`` records the snapshot date, source, caseload, row
@@ -79,7 +80,7 @@ _DEFAULT_STORE = "data/case-calendar.sqlite"
 # build_provider_stores.DERIVED_TABLES; the snapshot carries only the
 # CourtListener-fetched INPUTS (entries / dockets / courts) the benchmark
 # replays from.
-_MODEL_OUTPUT_TABLES = ("hearings", "deadlines", "case_summaries")
+_MODEL_OUTPUT_TABLES = ("hearings", "deadlines", "deadline_actions", "case_summaries")
 
 
 def _store_path_from_config(config_path: str) -> str:

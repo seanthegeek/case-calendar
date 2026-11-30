@@ -36,13 +36,17 @@ previously-vague entry as several specific events, so reprocessing can leave
 duplicate rows that need manual cleanup. For a significance-only reclassify
 (which can't create duplicates), use `classify_significance.py` instead.
 
-Deadlines are protected from older entries: each deadline records the entry
-(or the verify-pass day) that last set its date or status, and a reprocessed
-entry filed before that one changes nothing on the deadline except adding
-itself to its source entries. The script's output then shows an INFO line
-starting `holding deadline action filed before the decider`, naming the
-deadline and its decider. To change that deadline, reprocess the decider
-entry (the id after `decided_by=entry:`) instead.
+A reprocessed entry's deadline actions replace the actions it recorded
+before, and each deadline it touches is rebuilt from all of its recorded
+actions in the court's filing order (see
+[agent-docs/DESIGN-DECISIONS.md](../agent-docs/DESIGN-DECISIONS.md#filing-deadlines-tracked-in-parallel-to-hearings-in-the-same-store)).
+So reprocessing an older entry only changes a deadline where that entry's
+place in filing order lets it: a later order or filing still overrides it.
+A deadline that already existed when the store was upgraded to recorded
+actions starts from a baseline of its fields; reprocessing one of its older
+source entries changes nothing, and only its latest-filed source can still
+correct it. When an entry changes nothing on a deadline, the output shows an
+INFO line `deadline actions from entry <id> left case=... key=... unchanged`.
 
 ### `classify_significance.py`
 
@@ -140,6 +144,12 @@ uv run python scripts/heal_drifted_keys.py
 # Write the changes back to the store.
 uv run python scripts/heal_drifted_keys.py --apply
 ```
+
+The same sweep repairs deadlines left with a drifted key. A deadline it
+renames or merges into its base loses its recorded actions: the surviving row
+starts again from one baseline of its healed fields, so later entries replay
+on top of the heal instead of undoing it (`heal_key_derived_titles.py` does
+the same for each deadline whose title it rewrites).
 
 Flags: `--db <path>` (default `data/case-calendar.sqlite`), `--apply` (persist;
 omit for a dry run). Renaming a key changes its ICS UID and Google / Microsoft

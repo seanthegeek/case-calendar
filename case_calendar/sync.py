@@ -18,7 +18,7 @@ import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
@@ -27,12 +27,11 @@ from . import llm, pdf, summary as summary_mod, url_validator
 from .courtlistener import CourtListener
 from .courts import tz_for
 from .extractor import is_extractable
-from .deadline_decider import (
-    EntryFilingOrder,
-    Order,
-    format_decider,
-    order_against,
-    parse_decider,
+from .deadline_replay import (
+    baseline_source_ids,
+    is_frozen,
+    order_actions,
+    replay,
 )
 from .store import Store, compact_recap_documents
 
@@ -608,96 +607,6 @@ def _deadline_local_to_utc(
     if time_str and time_str.strip().lower() in ("null", "none", ""):
         time_str = None
     return _local_to_utc(date_str, time_str or DEADLINE_DEFAULT_LOCAL_TIME, tz)
-
-
-def _local_day(due_at_utc: str, tz: str) -> str:
-    """The court-local calendar day (``YYYY-MM-DD``) of a stored UTC due
-    timestamp."""
-    return (
-        datetime.fromisoformat(due_at_utc).astimezone(ZoneInfo(tz)).date().isoformat()
-    )
-
-
-def _same_due_day(old_due: Optional[str], new_due: Optional[str], tz: str) -> bool:
-    """True when two stored due timestamps fall on the same court-local day
-    in ``tz``, or are both absent (a conditional deadline with no date).
-
-    Identical values are equal without a timezone lookup, so a re-add that
-    leaves the date alone (a RESCHEDULE with no ``local_date``) never parses
-    the row's stored timezone.
-    """
-    if old_due == new_due:
-        return True
-    if not old_due or not new_due:
-        return False
-    return _local_day(old_due, tz) == _local_day(new_due, tz)
-
-
-def _status_after_readd(
-    existing: dict[str, Any],
-    new_due_at_utc: Optional[str],
-    tz: str,
-) -> str:
-    """Status a deadline row takes when an applied ADD / RESCHEDULE action
-    lands on an existing row.
-
-    - ``met`` stays met when the court-local due day is unchanged (or the
-      row and the action both have no date); a new time on that day is
-      saved and the row stays met.
-    - ``passed`` stays passed only when the due timestamp is exactly
-      unchanged; any other change, even a new time on the same day, goes
-      back to ``pending``.
-    - Anything else, ``cancelled`` included, becomes ``pending``: an
-      applied action re-setting a cancelled deadline revives it.
-
-    ``tz`` must be the timezone the new date was converted with, so both
-    days are read in the same zone.
-    """
-    status = existing.get("status") or "pending"
-    old_due = existing.get("due_at_utc")
-    if status == "passed":
-        return "passed" if new_due_at_utc == old_due else "pending"
-    if status == "met" and _same_due_day(old_due, new_due_at_utc, tz):
-        return "met"
-    return "pending"
-
-
-# Deadline actions that state the row's date or status, so an entry known
-# to be filed after the row's decider becomes the decider even when the
-# value it states is the one already stored. A RESCHEDULE_DEADLINE states
-# a value only when it carries a date.
-_STATING_DEADLINE_ACTIONS = ("ADD_DEADLINE", "CANCEL_DEADLINE", "MARK_FILED")
-
-
-def _next_decider(
-    existing: dict[str, Any],
-    written: dict[str, Any],
-    action: dict[str, Any],
-    order: Order,
-    actor: str,
-) -> Any:
-    """The ``decided_by`` value an applied deadline action leaves on an
-    existing row.
-
-    The actor (``entry:<id>``) becomes the decider when the action changed
-    the due date or the status, or when it states the current value (see
-    ``_STATING_DEADLINE_ACTIONS``) and either is known to be filed after the
-    decider or the decider is unknown. Otherwise the stored value is kept.
-    """
-    changed = existing.get("due_at_utc") != written.get("due_at_utc") or (
-        existing.get("status") != written.get("status")
-    )
-    if changed:
-        return actor
-    atype = (action.get("type") or "").upper()
-    states = atype in _STATING_DEADLINE_ACTIONS or (
-        atype == "RESCHEDULE_DEADLINE" and bool(action.get("local_date"))
-    )
-    if states and (
-        order == "later" or parse_decider(existing.get("decided_by")).unknown
-    ):
-        return actor
-    return existing.get("decided_by")
 
 
 def _append_audit_line(
@@ -1803,6 +1712,9 @@ def heal_key_derived_titles(
             updated = dict(d)
             updated["title"] = new_title
             store.upsert_deadline(updated)
+            # A direct write: the row's history becomes one baseline of the
+            # healed row, or the next replay would restore the old title.
+            store.rebaseline_deadline(d["case_id"], key)
 
     if apply and changes:
         store.conn.commit()
@@ -1874,6 +1786,10 @@ def heal_drifted_deadline_keys(
                     (case_id, key),
                 )
                 store.upsert_deadline(new_row)
+                # The old key's recorded actions go with it; the renamed row
+                # starts from a baseline of itself.
+                store.delete_deadline_actions(case_id, key)
+                store.rebaseline_deadline(case_id, base)
         elif base_row is not None and _same_logical_slot(
             store, d, base_row, slot_field="due_at_utc"
         ):
@@ -1913,6 +1829,8 @@ def heal_drifted_deadline_keys(
                     "DELETE FROM deadlines WHERE case_id=? AND deadline_key=?",
                     (case_id, key),
                 )
+                store.delete_deadline_actions(case_id, key)
+                store.rebaseline_deadline(case_id, base)
     if apply and changes:
         store.conn.commit()
     return changes
@@ -3326,23 +3244,25 @@ class CaseSyncer:
         now: Optional[datetime] = None,
     ) -> bool:
         """Apply one verify-pass action to a pending deadline. Returns True
-        when the row was changed.
+        when the action was recorded.
 
-        Every applied action records the verify pass as the row's decider,
-        on the court-local day of the run (``now``, default the current
-        time, read in ``tz``), so an entry the court filed before that day
-        cannot undo it (see ``deadline_decider``).
+        The action is recorded as a verify action (see ``deadline_replay``),
+        placed after every action recorded before it, and the row is
+        rebuilt by replay. CANCEL_HEARING and DELETE_HALLUCINATION record a
+        cancel, MARK_FILED a filing, and RESCHEDULE_HEARING a dated
+        reschedule. ``now`` (default the current time, read in ``tz``) gives
+        the court-local day of the run, stored for the audit trail.
         """
         atype = (action.get("type") or "UNCLEAR").upper()
         if atype in ("CONFIRM", "UNCLEAR"):
             return False
 
-        merged = dict(deadline)
         sources = list(deadline.get("source_entry_ids") or [])
         audit_note: Optional[str] = None
+        recorded: dict[str, Any]
 
         if atype == "CANCEL_HEARING":
-            merged["status"] = "cancelled"
+            recorded = {"type": "CANCEL_DEADLINE"}
             audit_note = action.get("reason") or "Vacated per recent docket entries"
         elif atype == "DELETE_HALLUCINATION":
             if not self._delete_hallucination_allowed(
@@ -3353,12 +3273,12 @@ class CaseSyncer:
                 recent_entries or [],
             ):
                 return False
-            merged["status"] = "cancelled"
+            recorded = {"type": "CANCEL_DEADLINE"}
             audit_note = (
                 action.get("reason") or "No docket entry supports this deadline"
             )
         elif atype == "MARK_FILED":
-            merged["status"] = "met"
+            recorded = {"type": "MARK_FILED"}
         elif atype == "RESCHEDULE_HEARING":
             local_date = action.get("local_date")
             if not local_date:
@@ -3368,10 +3288,9 @@ class CaseSyncer:
                     deadline.get("deadline_key"),
                 )
                 return False
-            convert_tz = deadline.get("timezone") or tz
-            merged["due_at_utc"] = _deadline_local_to_utc(
-                local_date, action.get("local_time"), convert_tz
-            )
+            recorded = {"type": "RESCHEDULE_DEADLINE", "local_date": local_date}
+            if action.get("local_time"):
+                recorded["local_time"] = action["local_time"]
             audit_note = action.get("reason") or "Extended per recent docket entries"
         else:
             log.warning(
@@ -3382,12 +3301,6 @@ class CaseSyncer:
             )
             return False
 
-        if audit_note is not None:
-            merged["audit_notes"] = _append_audit_line(
-                deadline.get("audit_notes"),
-                "verify-pass",
-                audit_note,
-            )
         log.info(
             "verify_deadline applying %s case=%s key=%r reason=%s",
             atype,
@@ -3395,12 +3308,28 @@ class CaseSyncer:
             deadline.get("deadline_key"),
             (action.get("reason") or "")[:120],
         )
-        merged["source_entry_ids"] = sources
+        key = deadline["deadline_key"]
         run_at = now or datetime.now(timezone.utc)
-        merged["decided_by"] = format_decider(
-            verify_on=run_at.astimezone(ZoneInfo(tz)).date()
+        self.store.ensure_deadline_baseline(case.case_id, key)
+        self.store.record_verify_deadline_action(
+            case.case_id,
+            key,
+            recorded,
+            court_tz=tz,
+            verify_day=run_at.astimezone(ZoneInfo(tz)).date().isoformat(),
         )
-        self.store.upsert_deadline(merged)
+        meta = self.store.get_docket_meta(docket_id) or {}
+        self._materialise_deadline(
+            case.case_id,
+            key,
+            court_id=meta.get("court_id") or "",
+            docket_id=docket_id,
+            audit_notes=_append_audit_line(
+                deadline.get("audit_notes"), "verify-pass", audit_note
+            )
+            if audit_note is not None
+            else None,
+        )
         return True
 
     def mark_passed_deadlines(self, case_ids: Iterable[str]) -> list[str]:
@@ -3591,15 +3520,25 @@ class CaseSyncer:
             canonical_docket_id=canonical_docket_id,
         )
 
+        # Deadline actions are grouped by key, in the order the extractor
+        # emitted them (a CANCEL then an ADD of one key stays in that
+        # order), then recorded and replayed once per key.
+        deadline_actions: dict[str, list[dict[str, Any]]] = {}
         for action in actions:
             action = _normalize_action_category(action)
             atype = (action.get("type") or "").upper()
             stats["actions"] += 1
             if atype.endswith("_DEADLINE") or atype == "MARK_FILED":
-                self._apply_deadline_action(case, docket_id, tz, entry, action)
+                key = self._validate_deadline_action(case, docket_id, tz, entry, action)
+                if key is not None:
+                    deadline_actions.setdefault(key, []).append(action)
             else:
                 _validate_action_dial_in(action)
                 self._apply_action(case, docket_id, tz, entry, action)
+        for key, key_actions in deadline_actions.items():
+            self._record_and_replay_deadline(
+                case, docket_id, court_id, tz, entry, key, key_actions
+            )
 
         return True
 
@@ -3929,44 +3868,36 @@ class CaseSyncer:
 
     # --- deadlines ---
 
-    def _order_against_decider(
-        self,
-        existing: dict[str, Any],
-        docket_id: int,
-        entry: dict[str, Any],
-    ) -> Order:
-        """How ``entry`` ranks against the row's recorded decider (see
-        ``deadline_decider.order_against``). The entry's own filing date
-        and number come from the entry as delivered; its docket's number
-        and court from the cached docket details."""
-        meta = self.store.get_docket_meta(docket_id) or {}
-        actor = EntryFilingOrder(
-            docket_id=docket_id,
-            entry_number=entry.get("entry_number"),
-            date_filed=entry.get("date_filed"),
-            docket_number=meta.get("docket_number"),
-            court_id=meta.get("court_id"),
-        )
-        return order_against(
-            entry["id"],
-            actor,
-            parse_decider(existing.get("decided_by")),
-            self.store.get_entry_filing_order,
-        )
+    # The action fields recorded for replay; anything else the extractor
+    # returns (a reason, a confidence) is not stored.
+    _RECORDED_DEADLINE_FIELDS = (
+        "type",
+        "local_date",
+        "local_time",
+        "conditional",
+        "title",
+        "notes",
+        "significance",
+        "deadline_type",
+    )
 
-    def _apply_deadline_action(
+    def _validate_deadline_action(
         self,
         case: CaseConfig,
         docket_id: int,
         tz: str,
         entry: dict[str, Any],
         action: dict[str, Any],
-    ) -> None:
+    ) -> Optional[str]:
+        """Check one deadline action before it is recorded. Returns its
+        deadline key, or None when the action is dropped (and logged): no
+        key, a date-less ADD that is not conditional, the end of a Speedy
+        Trial Act excluded period, or a key owned by another court."""
         atype = (action.get("type") or "").upper()
         key = action.get("deadline_key")
         if not key:
             log.warning("deadline action without deadline_key: %s", action)
-            return
+            return None
 
         # ADD_DEADLINE with no date is allowed ONLY when the LLM explicitly
         # marks it conditional (deadline runs from an unknown future event,
@@ -3985,7 +3916,7 @@ class CaseSyncer:
                     key,
                     entry["id"],
                 )
-                return
+                return None
             log.info(
                 "applying conditional ADD_DEADLINE: case=%s key=%r entry=%s notes=%r",
                 case.case_id,
@@ -4007,7 +3938,7 @@ class CaseSyncer:
                 entry["id"],
                 action.get("local_date"),
             )
-            return
+            return None
 
         log.info(
             "applying %s case=%s key=%r entry=%s date=%s",
@@ -4032,157 +3963,204 @@ class CaseSyncer:
                 entry["id"],
                 atype,
             )
-            return
-        eid = entry["id"]
-        prev_sources = list(existing.get("source_entry_ids", [])) if existing else []
-        if eid not in prev_sources:
-            prev_sources.append(eid)
-        sticky_docket_id = existing.get("docket_id") if existing else docket_id
-        sticky_tz = existing.get("timezone") if existing else tz
+            return None
+        return key
 
-        actor = format_decider(entry_id=eid)
-        # Held: the court filed this entry before the entry (or the verify
-        # pass day) that last set the row's date or status, so the later
-        # decision stands — whatever the action type, and whether or not
-        # the entry was already a source. Only the entry id is recorded, so
-        # the verify pass sees the entry's text as context.
-        order: Order = "unordered"
-        if existing is not None:
-            order = self._order_against_decider(existing, docket_id, entry)
-            if order == "earlier":
-                if eid not in (existing.get("source_entry_ids") or []):
-                    self.store.upsert_deadline(
-                        dict(existing, source_entry_ids=prev_sources)
-                    )
-                log.info(
-                    "holding deadline action filed before the decider: case=%s "
-                    "key=%r entry=%s type=%s decided_by=%s — no change",
-                    case.case_id,
-                    key,
-                    eid,
-                    atype,
-                    existing.get("decided_by"),
-                )
-                return
+    def _record_and_replay_deadline(
+        self,
+        case: CaseConfig,
+        docket_id: int,
+        court_id: str,
+        tz: str,
+        entry: dict[str, Any],
+        key: str,
+        actions: list[dict[str, Any]],
+    ) -> None:
+        """Record one entry's validated actions on one deadline key, then
+        rebuild the deadline from all of the key's recorded actions in
+        filing order (see ``deadline_replay``).
 
-        if atype == "CANCEL_DEADLINE":
-            if existing:
-                merged = dict(existing)
-                merged.update(
-                    status="cancelled",
-                    notes=action.get("notes") or existing.get("notes"),
-                    source_entry_ids=prev_sources,
-                    docket_id=sticky_docket_id,
-                )
-                merged["decided_by"] = _next_decider(
-                    existing, merged, action, order, actor
-                )
-                self.store.upsert_deadline(merged)
-            elif action.get("local_date"):
-                # Same fallback as hearings: insert a fresh row directly into
-                # 'cancelled' so the audit trail captures the vacatur.
-                due_at_utc = _deadline_local_to_utc(
-                    action["local_date"], action.get("local_time"), tz
-                )
-                self.store.upsert_deadline(
-                    {
-                        "case_id": case.case_id,
-                        "deadline_key": key,
-                        "title": action.get("title") or _fallback_deadline_title(key),
-                        "due_at_utc": due_at_utc,
-                        "timezone": tz,
-                        "notes": action.get("notes"),
-                        "status": "cancelled",
-                        "significance": action.get("significance") or "major",
-                        "deadline_type": action.get("deadline_type"),
-                        "docket_id": docket_id,
-                        "source_entry_ids": prev_sources,
-                        "decided_by": actor,
-                    }
-                )
-            else:
-                log.warning(
-                    "CANCEL_DEADLINE on unknown key with no local_date: "
-                    "case=%s key=%r entry=%s — dropping",
-                    case.case_id,
-                    key,
-                    entry["id"],
-                )
-            return
-
-        if atype == "MARK_FILED":
-            if existing:
-                merged = dict(existing)
-                merged.update(
-                    status="met",
-                    source_entry_ids=prev_sources,
-                    docket_id=sticky_docket_id,
-                )
-                merged["decided_by"] = _next_decider(
-                    existing, merged, action, order, actor
-                )
-                self.store.upsert_deadline(merged)
-            else:
-                log.info(
-                    "MARK_FILED on unknown key (no row to update): "
-                    "case=%s key=%r entry=%s",
-                    case.case_id,
-                    key,
-                    entry["id"],
-                )
-            return
-
-        # ADD_DEADLINE / RESCHEDULE_DEADLINE
-        # Convert via the existing row's tz (sticky) so a sibling-docket
-        # extension doesn't shift the deadline's wall-clock by tz.
-        convert_tz = (existing.get("timezone") if existing else None) or tz
-        due_at_utc = existing.get("due_at_utc") if existing else None
-        if action.get("local_date"):
-            due_at_utc = _deadline_local_to_utc(
-                action["local_date"], action.get("local_time"), convert_tz
+        Recorded even when no row exists yet, so a filing (MARK_FILED) read
+        before the order that sets its deadline applies once the order
+        arrives. The entry's filing position is stored with the actions
+        because ``process_entry`` stores the entry itself only afterwards.
+        """
+        meta = self.store.get_docket_meta(docket_id) or {}
+        self.store.ensure_deadline_baseline(case.case_id, key)
+        self.store.record_entry_deadline_actions(
+            case.case_id,
+            key,
+            entry_id=entry["id"],
+            docket_id=docket_id,
+            actions=[
+                {f: a[f] for f in self._RECORDED_DEADLINE_FIELDS if f in a}
+                for a in actions
+            ],
+            court_tz=tz,
+            date_filed=entry.get("date_filed"),
+            entry_number=entry.get("entry_number"),
+            docket_number=meta.get("docket_number"),
+            court_id=meta.get("court_id"),
+        )
+        outcome = self._materialise_deadline(
+            case.case_id,
+            key,
+            court_id=court_id,
+            docket_id=docket_id,
+            new_source=entry["id"],
+        )
+        if outcome == "no-row":
+            log.info(
+                "deadline actions from entry %s recorded for case=%s key=%r; no "
+                "recorded action creates the row yet",
+                entry["id"],
+                case.case_id,
+                key,
             )
-        elif atype == "ADD_DEADLINE" and action.get("conditional"):
-            # Explicitly conditional — clear any prior date so the renderer
-            # skips this row and the summary scaffold surfaces the verbatim
-            # court text in `notes` instead of an estimated date.
-            due_at_utc = None
-        significance = action.get("significance") or (
-            existing.get("significance") if existing else None
-        )
-        # The status the row takes (see _status_after_readd): restating the
-        # same day keeps met and (at the exact same time) passed; anything
-        # else, a cancelled row included, goes to pending.
-        status = "pending"
-        if existing is not None:
-            status = _status_after_readd(existing, due_at_utc, convert_tz)
-            if status != "pending":
-                log.info(
-                    "keeping deadline status %r on re-add: case=%s key=%r entry=%s",
-                    status,
-                    case.case_id,
-                    key,
-                    eid,
+        elif outcome == "unchanged":
+            log.info(
+                "deadline actions from entry %s left case=%s key=%r unchanged "
+                "(same values, or filed before what decided them)",
+                entry["id"],
+                case.case_id,
+                key,
+            )
+
+    # The fields replay rebuilds; a replay that leaves them all unchanged
+    # writes nothing about them.
+    _REPLAYED_DEADLINE_FIELDS = (
+        "title",
+        "due_at_utc",
+        "status",
+        "notes",
+        "significance",
+        "deadline_type",
+    )
+
+    def _materialise_deadline(
+        self,
+        case_id: str,
+        key: str,
+        *,
+        court_id: str,
+        docket_id: int,
+        new_source: Optional[int] = None,
+        audit_notes: Optional[str] = None,
+    ) -> Literal["changed", "unchanged", "no-row"]:
+        """Rebuild one deadline from its recorded actions and write the
+        result into its row. Returns ``"changed"`` when the date, status or
+        text changed (or the row was created), ``"no-row"`` when no recorded
+        action creates the row yet, else ``"unchanged"``.
+
+        - The row's timezone and docket stay as they are (a new row takes
+          the zone and docket of the entry that created it in the replay).
+        - ``source_entry_ids`` only grows (``new_source`` is appended).
+        - ``audit_notes`` and the calendar event ids are kept, except that
+          the verify pass passes its new ``audit_notes``.
+        - ``passed`` is the clock's: replay never produces it, and a passed
+          row whose replay gives pending at the identical due time stays
+          passed.
+        - Nothing is written (no ``last_updated`` bump, no stale summary)
+          when nothing changed.
+
+        Recorded entry actions from another court than ``court_id`` are
+        ignored, as the cross-court guard ignores them for an existing row
+        (they can be recorded while the key has no row). A key whose
+        baseline is frozen (its row could not be read when the baseline was
+        seeded) is left alone. Joins the caller's transaction (no commit).
+        """
+        label = f"case={case_id} key={key!r}"
+        existing = self.store.get_deadline(case_id, key)
+        items = self.store.get_deadline_actions(case_id, key)
+        if any(is_frozen(i) for i in items):
+            log.warning(
+                "deadline %s has a frozen baseline (its row could not be read "
+                "when the baseline was seeded); leaving it as it is",
+                label,
+            )
+            return "unchanged"
+        if court_id:
+            items = [
+                i
+                for i in items
+                if not (
+                    i["position"] is not None
+                    and i["position"]["court_id"]
+                    and i["position"]["court_id"] != court_id
                 )
-        merged: dict[str, Any] = {
-            "case_id": case.case_id,
-            "deadline_key": key,
-            "title": action.get("title")
-            or (existing.get("title") if existing else _fallback_deadline_title(key)),
-            "due_at_utc": due_at_utc,
-            "timezone": sticky_tz,
-            "notes": action.get("notes")
-            or (existing.get("notes") if existing else None),
-            "status": status,
-            "significance": significance,
-            "deadline_type": action.get("deadline_type")
-            or (existing.get("deadline_type") if existing else None),
-            "gcal_event_id": existing.get("gcal_event_id") if existing else None,
-            "docket_id": sticky_docket_id,
-            "source_entry_ids": prev_sources,
-        }
-        merged["decided_by"] = (
-            _next_decider(existing, merged, action, order, actor)
-            if existing is not None
-            else actor
+            ]
+        ordered = order_actions(
+            items, self.store.get_entry_filing_order(baseline_source_ids(items))
         )
-        self.store.upsert_deadline(merged)
+        result = replay(
+            ordered,
+            row_tz=existing["timezone"] if existing else None,
+            fallback_title=_fallback_deadline_title(key),
+            to_utc=_deadline_local_to_utc,
+            label=label,
+        )
+        if existing is None:
+            if result is None:
+                return "no-row"
+            merged: dict[str, Any] = {
+                "case_id": case_id,
+                "deadline_key": key,
+                "timezone": result["timezone"],
+                "docket_id": result["docket_id"]
+                if result["docket_id"] is not None
+                else docket_id,
+                "gcal_event_id": None,
+                "audit_notes": None,
+                # Every entry recorded on the key, so a filing recorded
+                # before the order that created the row is a source too.
+                "source_entry_ids": list(
+                    dict.fromkeys(
+                        i["entry_id"]
+                        for i in items
+                        if i["source"] == "entry" and i["entry_id"] is not None
+                    )
+                ),
+            }
+        else:
+            merged = dict(existing)
+            merged["source_entry_ids"] = list(existing.get("source_entry_ids") or [])
+            if result is None:
+                # A row written outside the replay after its key already had
+                # actions, none of which creates a row: keep its fields.
+                log.warning(
+                    "deadline %s: no recorded action creates the row; keeping "
+                    "its fields (written without rebaseline_deadline?)",
+                    label,
+                )
+        if result is not None:
+            merged.update(
+                title=result["title"],
+                due_at_utc=result["due_at_utc"],
+                status=result["status"],
+                notes=result["notes"],
+                significance=result["significance"],
+                deadline_type=result["deadline_type"],
+            )
+            if (
+                existing is not None
+                and existing.get("status") == "passed"
+                and result["status"] == "pending"
+                and result["due_at_utc"] == existing.get("due_at_utc")
+            ):
+                merged["status"] = "passed"
+        if new_source is not None and new_source not in merged["source_entry_ids"]:
+            merged["source_entry_ids"].append(new_source)
+        if audit_notes is not None:
+            merged["audit_notes"] = audit_notes
+        changed = existing is None or any(
+            merged[f] != existing.get(f) for f in self._REPLAYED_DEADLINE_FIELDS
+        )
+        if changed or (
+            existing is not None
+            and (
+                merged["source_entry_ids"] != existing.get("source_entry_ids")
+                or merged.get("audit_notes") != existing.get("audit_notes")
+            )
+        ):
+            self.store.upsert_deadline(merged)
+        return "changed" if changed else "unchanged"

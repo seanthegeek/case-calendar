@@ -9,6 +9,7 @@ short-circuit, the entry-fingerprint dedup, and reschedule/cancel flows.
 from __future__ import annotations
 
 import json
+import logging
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -1630,7 +1631,7 @@ class TestCrossCourtContextFilter:
 
 class TestCrossCourtActionGuard:
     """The LLM context filter prevents the model from *seeing* cross-court
-    rows on the same case, but ``_apply_action`` / ``_apply_deadline_action``
+    rows on the same case, but ``_apply_action`` / ``_validate_deadline_action``
     look up ``existing`` by ``(case_id, key)`` only. When an LLM in court B
     independently invents a kebab-case key that happens to collide with an
     existing court-A row (generic slugs like ``petitioner-reply-brief-
@@ -3104,7 +3105,7 @@ class TestDeadlineExtraction:
         rows = store.get_deadlines("us-v-x")
         assert len(rows) == 1
         # The time update landed — proves the coerced RESCHEDULE_DEADLINE
-        # reached `_apply_deadline_action` and was processed normally.
+        # reached the deadline replay and was processed normally.
         # (Court tz on the fake docket is ET → 9 AM = 13:00 UTC.)
         assert rows[0]["due_at_utc"] == "2025-07-11T13:00:00+00:00"
         # Both source entries on the audit trail.
@@ -3210,17 +3211,22 @@ class TestDeadlineExtraction:
         )
         cl = FakeCourtListener(dockets={100: _docket()})
         syncer = CaseSyncer(cl, store)
-        with caplog.at_level(logging.WARNING, logger="case_calendar.sync"):
+        with caplog.at_level(logging.INFO, logger="case_calendar.sync"):
             syncer.process_entry(
                 case,
                 100,
                 _entry(1, "ORDER vacating briefing schedule"),
             )
+        # No row, but the cancel is recorded: an order read later that
+        # sets this key replays it in filing order.
         assert store.get_deadlines("us-v-x") == []
-        assert any(
-            "CANCEL_DEADLINE on unknown key with no local_date" in r.message
-            for r in caplog.records
-        ), [r.message for r in caplog.records]
+        assert [
+            i["actions"] for i in store.get_deadline_actions("us-v-x", "ghost-key")
+        ] == [[{"type": "CANCEL_DEADLINE", "notes": "something cancelled"}]]
+        assert (
+            "deadline actions from entry 1 recorded for case=us-v-x key='ghost-key'; "
+            "no recorded action creates the row yet"
+        ) in [r.message for r in caplog.records]
 
     def test_mark_filed_unknown_key_logs_and_does_not_insert(
         self,
@@ -3229,9 +3235,9 @@ class TestDeadlineExtraction:
         monkeypatch,
         caplog,
     ):
-        # MARK_FILED on a key we never saw an ADD_HEARING for is a benign log —
-        # the deadline was filtered out or predates our store. Don't
-        # create a fictional "met" row.
+        # MARK_FILED on a key with no row creates no fictional "met" row.
+        # It is recorded, so the order that sets the deadline (read later)
+        # replays it.
         import logging
 
         make_llm_stub(
@@ -3249,9 +3255,11 @@ class TestDeadlineExtraction:
                 _entry(1, "RESPONSE brief filed (briefing schedule complete)"),
             )
         assert store.get_deadlines("us-v-x") == []
-        assert any("MARK_FILED on unknown key" in r.message for r in caplog.records), [
-            r.message for r in caplog.records
-        ]
+        assert len(store.get_deadline_actions("us-v-x", "ghost-key")) == 1
+        assert any(
+            "no recorded action creates the row yet" in r.message
+            for r in caplog.records
+        ), [r.message for r in caplog.records]
 
     def test_reschedule_deadline_without_local_date_keeps_existing_date(
         self,
@@ -3612,9 +3620,9 @@ class TestDeadlineStatusOnReadd:
         [
             # A new entry re-adds the conditional deadline after it was met.
             ({"type": "MARK_FILED", "deadline_key": "reply-mtd"}, 3, "met", "met"),
-            # The cancelling entry (the row's decider) is re-read and now
-            # emits only the conditional ADD: it applies, and an applied add
-            # on a cancelled row revives it.
+            # The cancelling entry (the latest) is re-read and now emits
+            # only the conditional ADD: its new actions replace its cancel,
+            # and the row is pending again.
             (
                 {"type": "CANCEL_DEADLINE", "deadline_key": "reply-mtd"},
                 2,
@@ -3671,13 +3679,14 @@ class TestDeadlineStatusOnReadd:
     def test_reread_of_only_source_keeps_met_set_without_a_source_entry(
         self, store, case, monkeypatch
     ):
-        # A row marked met by a write that leaves its decider alone (here a
-        # direct store write): the creating entry is still the decider, so
-        # its re-read applies, and the same-day rule keeps the row met.
+        # A row marked met by a direct store write, rebaselined as the rule
+        # requires: its only source is the open entry, so its re-read
+        # applies after the baseline and the same-day rule keeps it met.
         make_llm_stub(monkeypatch, by_entry={1: [self._add()]})
         syncer = CaseSyncer(FakeCourtListener(dockets={100: _docket()}), store)
         syncer.process_entry(case, 100, _entry(1, "ORDER: reply due by 5/31/2026"))
         store.upsert_deadline(dict(self._row(store), status="met"))
+        store.rebaseline_deadline("us-v-x", self.KEY)
         syncer.process_entry(
             case, 100, _entry(1, "ORDER: reply due by 5/31/2026 (full text)")
         )
@@ -3776,22 +3785,41 @@ class TestDeadlineStatusOnReadd:
             entry3_actions=[{"type": "RESCHEDULE_DEADLINE", "deadline_key": self.KEY}],
         )
         store.upsert_deadline(dict(self._row(store), timezone="Not/AZone"))
+        store.rebaseline_deadline("us-v-x", self.KEY)
         syncer.process_entry(case, 100, _entry(3, "ORDER: briefing schedule stands"))
         d = self._row(store)
         assert d["status"] == "met"
         assert d["source_entry_ids"] == [1, 2, 3]
 
+    def test_dated_action_on_row_with_bad_stored_timezone_is_skipped(
+        self, store, case, monkeypatch, caplog
+    ):
+        # Main raised on every later dated action; replay skips it with a
+        # WARNING and keeps the row.
+        syncer = self._seed_met(
+            store,
+            case,
+            monkeypatch,
+            entry3_actions=[self._add("2026-06-14")],
+        )
+        store.upsert_deadline(dict(self._row(store), timezone="Not/AZone"))
+        store.rebaseline_deadline("us-v-x", self.KEY)
+        with caplog.at_level(logging.WARNING, logger="case_calendar.deadline_replay"):
+            syncer.process_entry(case, 100, _entry(3, "ORDER: reply due 6/14"))
+        d = self._row(store)
+        assert (d["due_at_utc"], d["status"]) == ("2026-05-31T20:00:00+00:00", "met")
+        assert any("Not/AZone" in r.getMessage() for r in caplog.records)
 
-class TestHeldDeadlineAction:
-    """Each deadline row records its decider (``deadlines.decided_by``): the
-    entry, or the verify-pass day, that last set its date or status. An
-    action from an entry the court filed before the decider is held: it
-    changes nothing but the row's source list, whatever its type and
-    whether or not the entry was already a source. "Filed before" is the
-    court's filing order — ``date_filed``, then the PACER entry number on
-    the same PACER docket — not the order of ``source_entry_ids``. An
-    action that cannot be ordered against the decider applies."""
 
+_CASE = CaseConfig(
+    case_id="us-v-x",
+    name="United States v. X",
+    dockets=[100],
+    calendar="cyber",
+)
+
+
+class _DeadlineReplayHelpers:
     KEY = "reply-mtd"
 
     @staticmethod
@@ -3818,51 +3846,234 @@ class TestHeldDeadlineAction:
         return CaseSyncer(FakeCourtListener(dockets=dockets or {100: _docket()}), store)
 
     @staticmethod
-    def _numbered(eid, number, desc, date_filed="2026-01-01"):
+    def _numbered(eid, number, desc, date_filed="2026-01-01", docket_id=100):
         e = _entry(eid, desc, date_filed=date_filed)
-        e["entry_number"] = number
+        e.update(docket=docket_id, entry_number=number)
         return e
 
-    def test_reread_of_creating_entry_after_extension_and_filing_keeps_both(
-        self, store, case, monkeypatch, caplog
-    ):
-        import logging
+    @staticmethod
+    def _second_docket(docket_number, court_id="mad"):
+        d = _docket()
+        d.update(
+            id=200,
+            docket_number=docket_number,
+            court_id=court_id,
+            absolute_url="/docket/200/x/",
+        )
+        return d
 
+    @staticmethod
+    def _verify(syncer, case, store, action, now, tz="America/New_York"):
+        (row,) = store.get_deadlines("us-v-x")
+        assert syncer._apply_verify_deadline_action(case, 100, tz, row, action, now=now)
+
+
+class TestReviewFindings(_DeadlineReplayHelpers):
+    """The inputs that defeated the earlier fixes on this branch (F1-F3 and
+    R1-R4 from the reviews, S1, and a filing read before its order). Each
+    final row is what reading the entries in filing order gives."""
+
+    def test_f1_filing_read_last_keeps_the_restated_deadline_met(
+        self, store, case, monkeypatch
+    ):
+        # An order sets 5/31 (#10), the reply is filed (#20), a later order
+        # restates 5/31 (#30). The filing is read last.
         stub = {
-            1: [self._add(notes="Reply due by 5/31/2026.")],
+            1: [self._add()],
+            2: [self._act("MARK_FILED")],
+            3: [self._add()],
+        }
+        syncer = self._syncer(store, monkeypatch, stub)
+        syncer.process_entry(
+            case, 100, self._numbered(1, 10, "ORDER: reply due 5/31", "2026-05-01")
+        )
+        syncer.process_entry(
+            case,
+            100,
+            self._numbered(3, 30, "ORDER: reply due 5/31 stands", "2026-05-20"),
+        )
+        syncer.process_entry(
+            case, 100, self._numbered(2, 20, "REPLY brief filed", "2026-05-10")
+        )
+        d = self._row(store)
+        assert (d["due_at_utc"], d["status"]) == ("2026-05-31T20:00:00+00:00", "met")
+        # The past-due sweep has nothing to flip.
+        assert syncer._auto_mark_passed_stale("us-v-x") == 0
+
+    def test_f1_stub_filing_whose_text_arrives_last_keeps_met(
+        self, store, case, monkeypatch
+    ):
+        # The filing (#20) first arrives as a stub the extractor ignores;
+        # its text arrives after the restating order (#30).
+        stub: dict[int, list[dict]] = {1: [self._add()], 3: [self._add()]}
+        syncer = self._syncer(store, monkeypatch, stub)
+        syncer.process_entry(
+            case, 100, self._numbered(1, 10, "ORDER: reply due 5/31", "2026-05-01")
+        )
+        syncer.process_entry(
+            case, 100, self._numbered(2, 20, "ORDER: docket text pending", "2026-05-10")
+        )
+        syncer.process_entry(
+            case,
+            100,
+            self._numbered(3, 30, "ORDER: reply due 5/31 stands", "2026-05-20"),
+        )
+        stub[2] = [self._act("MARK_FILED")]
+        syncer.process_entry(
+            case, 100, self._numbered(2, 20, "REPLY brief filed", "2026-05-10")
+        )
+        d = self._row(store)
+        assert (d["due_at_utc"], d["status"]) == ("2026-05-31T20:00:00+00:00", "met")
+
+    def test_f2_extension_read_last_is_the_date_the_filing_met(
+        self, store, case, monkeypatch
+    ):
+        # Order 5/31 (#10), extension to 6/14 (#20), reply filed (#30); the
+        # extension is read last.
+        stub = {
+            1: [self._add()],
             2: [self._act("RESCHEDULE_DEADLINE", local_date="2026-06-14")],
             3: [self._act("MARK_FILED")],
         }
         syncer = self._syncer(store, monkeypatch, stub)
-        syncer.process_entry(case, 100, _entry(1, "ORDER: reply due by 5/31/2026"))
         syncer.process_entry(
-            case, 100, _entry(2, "ORDER: extension granted to 6/14/2026")
+            case, 100, self._numbered(1, 10, "ORDER: reply due 5/31", "2026-05-01")
         )
-        syncer.process_entry(case, 100, _entry(3, "REPLY brief filed"))
-        assert self._row(store)["decided_by"] == "entry:3"
-        stub[1] = [self._add(notes="Reply due by 5/31/2026 (full order).")]
-        with caplog.at_level(logging.INFO, logger="case_calendar.sync"):
-            syncer.process_entry(
-                case, 100, _entry(1, "ORDER: reply due by 5/31/2026 (full text)")
-            )
+        syncer.process_entry(
+            case, 100, self._numbered(3, 30, "REPLY brief filed", "2026-05-20")
+        )
+        syncer.process_entry(
+            case,
+            100,
+            self._numbered(2, 20, "ORDER: extended, reply due 6/14", "2026-05-10"),
+        )
         d = self._row(store)
-        assert d["status"] == "met"
-        assert d["due_at_utc"] == "2026-06-14T20:00:00+00:00"
-        assert d["notes"] == "Reply due by 5/31/2026."
-        assert d["decided_by"] == "entry:3"
-        # The past-due sweep has nothing to flip.
-        assert syncer._auto_mark_passed_stale("us-v-x") == 0
-        held = [r.getMessage() for r in caplog.records if "holding" in r.message]
-        assert held == [
-            "holding deadline action filed before the decider: case=us-v-x "
-            "key='reply-mtd' entry=1 type=ADD_DEADLINE decided_by=entry:3 "
-            "— no change"
-        ]
+        assert (d["due_at_utc"], d["status"]) == ("2026-06-14T20:00:00+00:00", "met")
 
-    def test_held_entry_writes_no_text(self, store, case, monkeypatch):
-        # Entry 2 moved the deadline to 9 AM and rewrote its title and
-        # notes; entry 3 then cancelled it. Re-reads of entry 1 (filed
-        # first) write nothing, not even on the row's current day.
+    def test_f3_entry_filed_before_a_verify_run_but_read_after_it_applies(
+        self, store, case, monkeypatch
+    ):
+        # The verify pass extends to 6/14 on 5/20. A second extension to
+        # 6/21, filed 5/19, reaches the store on 5/22: the pass never saw it,
+        # so it is the court's last word.
+        stub = {
+            1: [self._add()],
+            5: [self._act("RESCHEDULE_DEADLINE", local_date="2026-06-21")],
+        }
+        syncer = self._syncer(store, monkeypatch, stub)
+        syncer.process_entry(
+            case, 100, self._numbered(1, 10, "ORDER: reply due 5/31", "2026-05-01")
+        )
+        self._verify(
+            syncer,
+            case,
+            store,
+            {"type": "RESCHEDULE_HEARING", "local_date": "2026-06-14"},
+            datetime(2026, 5, 20, 15, tzinfo=timezone.utc),
+        )
+        assert self._row(store)["due_at_utc"] == "2026-06-14T20:00:00+00:00"
+        syncer.process_entry(
+            case,
+            100,
+            self._numbered(
+                5, 50, "ORDER: further extension, reply due 6/21", "2026-05-19"
+            ),
+        )
+        d = self._row(store)
+        assert (d["due_at_utc"], d["status"]) == (
+            "2026-06-21T20:00:00+00:00",
+            "pending",
+        )
+
+    def test_r1_older_entry_first_read_as_a_stub_cannot_undo_later_entries(
+        self, store, case, monkeypatch
+    ):
+        # Entry 1 (filed 1/1) first arrives as a stub the extractor ignores.
+        # Entries 2 (6/14, filed 2/1) and 3 (filing, 3/1) settle the row.
+        # Entry 1's text arrives: ADD 5/31.
+        stub: dict[int, list[dict]] = {
+            2: [self._add("2026-06-14")],
+            3: [self._act("MARK_FILED")],
+        }
+        syncer = self._syncer(store, monkeypatch, stub)
+        syncer.process_entry(case, 100, _entry(1, "ORDER on motion", "2026-01-01"))
+        syncer.process_entry(
+            case, 100, _entry(2, "ORDER: reply due 6/14", "2026-02-01")
+        )
+        syncer.process_entry(case, 100, _entry(3, "REPLY brief filed", "2026-03-01"))
+        stub[1] = [self._add()]
+        syncer.process_entry(
+            case, 100, _entry(1, "ORDER: reply due by 5/31 (full)", "2026-01-01")
+        )
+        d = self._row(store)
+        assert (d["due_at_utc"], d["status"]) == ("2026-06-14T20:00:00+00:00", "met")
+        assert d["source_entry_ids"] == [2, 3, 1]
+
+    def test_r1b_older_cancel_first_read_as_a_stub_cannot_cancel_a_later_order(
+        self, store, case, monkeypatch
+    ):
+        stub: dict[int, list[dict]] = {2: [self._add("2026-06-14")]}
+        syncer = self._syncer(store, monkeypatch, stub)
+        syncer.process_entry(case, 100, _entry(1, "ORDER on motion", "2026-01-01"))
+        syncer.process_entry(
+            case, 100, _entry(2, "ORDER: reply due 6/14", "2026-02-01")
+        )
+        stub[1] = [self._act("CANCEL_DEADLINE")]
+        syncer.process_entry(
+            case, 100, _entry(1, "ORDER: reply deadline vacated (full)", "2026-01-01")
+        )
+        d = self._row(store)
+        assert (d["due_at_utc"], d["status"]) == (
+            "2026-06-14T20:00:00+00:00",
+            "pending",
+        )
+
+    def test_r2_reread_cannot_undo_a_verify_pass_reschedule(
+        self, store, case, monkeypatch
+    ):
+        syncer = self._syncer(store, monkeypatch, {1: [self._add()]})
+        syncer.process_entry(case, 100, _entry(1, "ORDER: reply due by 5/31/2026"))
+        self._verify(
+            syncer,
+            case,
+            store,
+            {"type": "RESCHEDULE_HEARING", "local_date": "2026-06-14"},
+            datetime(2026, 5, 20, 15, tzinfo=timezone.utc),
+        )
+        syncer.process_entry(case, 100, _entry(1, "ORDER: reply due 5/31 (full)"))
+        d = self._row(store)
+        assert d["due_at_utc"] == "2026-06-14T20:00:00+00:00"
+        assert d["source_entry_ids"] == [1]
+
+    def test_r3_later_dateless_reschedule_does_not_block_a_correction(
+        self, store, case, monkeypatch
+    ):
+        # Entry 1 read from stub text: 5/31. Entry 2 (filed later) only
+        # restates notes. Entry 1's PDF shows the real date, 6/5.
+        stub = {
+            1: [self._add()],
+            2: [self._act("RESCHEDULE_DEADLINE", notes="schedule stands")],
+        }
+        syncer = self._syncer(store, monkeypatch, stub)
+        syncer.process_entry(case, 100, _entry(1, "ORDER: reply due", "2026-01-01"))
+        syncer.process_entry(
+            case, 100, _entry(2, "ORDER: briefing schedule stands", "2026-01-02")
+        )
+        stub[1] = [self._add("2026-06-05")]
+        syncer.process_entry(
+            case, 100, _entry(1, "ORDER: reply due 6/5/2026 (full)", "2026-01-01")
+        )
+        d = self._row(store)
+        assert (d["due_at_utc"], d["status"]) == (
+            "2026-06-05T20:00:00+00:00",
+            "pending",
+        )
+        # The later entry's notes still win: text follows filing order.
+        assert d["notes"] == "schedule stands"
+
+    def test_r4_reread_of_an_older_entry_cannot_overwrite_later_text(
+        self, store, case, monkeypatch
+    ):
         stub = {
             1: [self._add(notes="Reply due by 5/31/2026.")],
             2: [
@@ -3872,540 +4083,593 @@ class TestHeldDeadlineAction:
                     local_time="09:00",
                     title="Reply (9 AM)",
                     notes="Reply now due 5/31/2026 at 9:00 AM.",
-                    significance="minor",
-                    deadline_type="reply",
                 )
             ],
             3: [self._act("CANCEL_DEADLINE", notes="Deadline vacated; case stayed.")],
         }
         syncer = self._syncer(store, monkeypatch, stub)
-        syncer.process_entry(case, 100, _entry(1, "ORDER: reply due by 5/31/2026"))
-        syncer.process_entry(case, 100, _entry(2, "ORDER: reply due 5/31 9 AM"))
-        stub[1] = [
-            self._add(
-                title="Reply in support of motion to dismiss",
-                notes="Reply due by 4:00 PM on 5/31/2026.",
-                significance="major",
-                deadline_type="brief",
-            )
-        ]
-        syncer.process_entry(case, 100, _entry(1, "ORDER: reply due 5/31 (full)"))
+        syncer.process_entry(
+            case, 100, _entry(1, "ORDER: reply due 5/31", "2026-01-01")
+        )
+        syncer.process_entry(
+            case, 100, _entry(2, "ORDER: reply due 9 AM", "2026-01-02")
+        )
+        stub[1] = [self._add(notes="Reply due by 4:00 PM on 5/31/2026.")]
+        syncer.process_entry(
+            case, 100, _entry(1, "ORDER: reply due (full)", "2026-01-01")
+        )
         d = self._row(store)
-        assert d["status"] == "pending"
-        assert d["due_at_utc"] == "2026-05-31T13:00:00+00:00"
-        assert d["title"] == "Reply (9 AM)"
-        assert d["notes"] == "Reply now due 5/31/2026 at 9:00 AM."
-        assert d["significance"] == "minor"
-        assert d["deadline_type"] == "reply"
-        syncer.process_entry(case, 100, _entry(3, "ORDER: reply deadline vacated"))
+        assert (d["due_at_utc"], d["title"], d["notes"]) == (
+            "2026-05-31T13:00:00+00:00",
+            "Reply (9 AM)",
+            "Reply now due 5/31/2026 at 9:00 AM.",
+        )
+        syncer.process_entry(case, 100, _entry(3, "ORDER: vacated", "2026-01-03"))
         stub[1] = [self._add(notes="Reply due by 5/31/2026 (again).")]
-        syncer.process_entry(case, 100, _entry(1, "ORDER: reply due 5/31 (full 2)"))
+        syncer.process_entry(case, 100, _entry(1, "ORDER: reply due (2)", "2026-01-01"))
         d = self._row(store)
-        assert d["status"] == "cancelled"
-        assert d["notes"] == "Deadline vacated; case stayed."
-        assert d["due_at_utc"] == "2026-05-31T13:00:00+00:00"
-
-    def test_reread_of_older_cancel_does_not_recancel_revived_row(
-        self, store, case, monkeypatch
-    ):
-        stub = {
-            1: [self._add()],
-            2: [self._act("CANCEL_DEADLINE", notes="vacated")],
-            3: [self._add(notes="reset")],
-        }
-        syncer = self._syncer(store, monkeypatch, stub)
-        syncer.process_entry(case, 100, _entry(1, "ORDER: reply due by 5/31/2026"))
-        syncer.process_entry(case, 100, _entry(2, "ORDER: reply deadline vacated"))
-        syncer.process_entry(case, 100, _entry(3, "ORDER: reply due by 5/31/2026"))
-        assert self._row(store)["status"] == "pending"
-        syncer.process_entry(case, 100, _entry(2, "ORDER: vacated (full text)"))
-        d = self._row(store)
-        assert d["status"] == "pending"
-        assert d["notes"] == "reset"
-        # The decider's own re-read still applies (and stays pending).
-        syncer.process_entry(
-            case, 100, _entry(3, "ORDER: reply due 5/31 (reset, full text)")
+        assert (d["status"], d["notes"]) == (
+            "cancelled",
+            "Deadline vacated; case stayed.",
         )
-        assert self._row(store)["status"] == "pending"
 
-    def test_reread_of_older_mark_filed_does_not_settle_new_obligation(
+    def test_s1_dateless_reschedule_does_not_revive_a_cancelled_deadline(
         self, store, case, monkeypatch
     ):
         stub = {
             1: [self._add()],
-            2: [self._act("MARK_FILED")],
-            3: [self._add("2026-06-30")],
-        }
-        syncer = self._syncer(store, monkeypatch, stub)
-        syncer.process_entry(case, 100, _entry(1, "ORDER: reply due by 5/31/2026"))
-        syncer.process_entry(case, 100, _entry(2, "REPLY brief filed"))
-        syncer.process_entry(case, 100, _entry(3, "ORDER: new reply due 6/30/2026"))
-        assert self._row(store)["status"] == "pending"
-        syncer.process_entry(case, 100, _entry(2, "REPLY brief filed (full text)"))
-        d = self._row(store)
-        assert d["status"] == "pending"
-        assert d["due_at_utc"] == "2026-06-30T20:00:00+00:00"
-
-    @pytest.mark.parametrize("local_time", [None, "09:00"])
-    def test_new_entry_that_cancels_and_resets_same_day_revives(
-        self, store, case, monkeypatch, local_time
-    ):
-        reset = self._add(**({"local_time": local_time} if local_time else {}))
-        stub = {1: [self._add()], 5: [self._act("CANCEL_DEADLINE"), reset]}
-        syncer = self._syncer(store, monkeypatch, stub)
-        syncer.process_entry(case, 100, _entry(1, "ORDER: reply due by 5/31/2026"))
-        syncer.process_entry(case, 100, _entry(5, "ORDER: vacated and reset"))
-        d = self._row(store)
-        assert d["status"] == "pending"
-        expected = "13:00" if local_time else "20:00"
-        assert d["due_at_utc"] == f"2026-05-31T{expected}:00+00:00"
-        assert d["decided_by"] == "entry:5"
-
-    def test_reread_cancelling_entry_that_now_cancels_and_resets_revives(
-        self, store, case, monkeypatch
-    ):
-        stub = {1: [self._add()], 2: [self._act("CANCEL_DEADLINE")]}
-        syncer = self._syncer(store, monkeypatch, stub)
-        syncer.process_entry(case, 100, _entry(1, "ORDER: reply due by 5/31/2026"))
-        syncer.process_entry(case, 100, _entry(2, "ORDER: reply deadline vacated"))
-        assert self._row(store)["status"] == "cancelled"
-        stub[2] = [self._act("CANCEL_DEADLINE"), self._add()]
-        syncer.process_entry(case, 100, _entry(2, "ORDER: vacated and reset"))
-        assert self._row(store)["status"] == "pending"
-
-    def test_held_entry_emitting_two_actions_is_held_for_both(
-        self, store, case, monkeypatch
-    ):
-        stub = {
-            1: [self._add()],
-            2: [self._act("MARK_FILED")],
-        }
-        syncer = self._syncer(store, monkeypatch, stub)
-        syncer.process_entry(case, 100, _entry(1, "ORDER: reply due by 5/31/2026"))
-        syncer.process_entry(case, 100, _entry(2, "REPLY brief filed"))
-        stub[1] = [self._act("CANCEL_DEADLINE"), self._add("2026-06-30")]
-        syncer.process_entry(case, 100, _entry(1, "ORDER: reply due 5/31 (full text)"))
-        d = self._row(store)
-        assert d["status"] == "met"
-        assert d["due_at_utc"] == "2026-05-31T20:00:00+00:00"
-
-    def test_new_entry_filed_before_the_decider_is_held(self, store, case, monkeypatch):
-        # Entry 1 (filed earlier) arrives after entry 3 (a backfill). It is
-        # new to the row but filed before the decider, so both its actions
-        # are held; it is still recorded as a source.
-        stub = {
-            3: [self._add()],
-            1: [self._act("CANCEL_DEADLINE"), self._add("2026-06-14")],
+            2: [self._act("CANCEL_DEADLINE")],
+            3: [self._act("RESCHEDULE_DEADLINE", notes="schedule to be reset")],
         }
         syncer = self._syncer(store, monkeypatch, stub)
         syncer.process_entry(
-            case, 100, _entry(3, "ORDER: reply due 5/31", date_filed="2026-02-01")
+            case, 100, _entry(1, "ORDER: reply due 5/31", "2026-01-01")
         )
-        syncer.process_entry(case, 100, _entry(1, "ORDER: vacated and reset to 6/14"))
+        syncer.process_entry(case, 100, _entry(2, "ORDER: vacated", "2026-01-02"))
+        syncer.process_entry(
+            case, 100, _entry(3, "ORDER: reply due date to be reset", "2026-01-03")
+        )
         d = self._row(store)
-        assert d["status"] == "pending"
-        assert d["due_at_utc"] == "2026-05-31T20:00:00+00:00"
-        assert d["source_entry_ids"] == [3, 1]
-        assert d["decided_by"] == "entry:3"
+        assert (d["status"], d["notes"]) == ("cancelled", "schedule to be reset")
 
-    def test_decider_is_by_filing_date_not_source_list_order(
+    def test_dateless_reschedule_on_an_unknown_key_creates_no_row(
         self, store, case, monkeypatch
     ):
-        # Entry 9 is filed later but processed first, so source_entry_ids is
-        # [9, 1]: its position says "oldest". It is the decider, so entry 1
-        # (filed earlier, processed later) is held, and entry 9's re-read
-        # applies.
-        stub = {
-            9: [self._add("2026-06-14")],
-            1: [self._add()],
-        }
+        # Main created a date-less pending row here.
+        stub = {1: [self._act("RESCHEDULE_DEADLINE", notes="briefing reset")]}
         syncer = self._syncer(store, monkeypatch, stub)
-        syncer.process_entry(
-            case, 100, _entry(9, "ORDER: reply due 6/14", date_filed="2026-02-01")
-        )
-        syncer.process_entry(case, 100, _entry(1, "ORDER: reply due by 5/31/2026"))
-        d = self._row(store)
-        assert d["source_entry_ids"] == [9, 1]
-        assert d["due_at_utc"] == "2026-06-14T20:00:00+00:00"
-        assert d["decided_by"] == "entry:9"
-        stub[9] = [self._add("2026-06-20")]
         syncer.process_entry(
             case,
             100,
-            _entry(9, "ORDER: reply due 6/20 (corrected)", date_filed="2026-02-01"),
+            _entry(1, "ORDER: briefing schedule reset, reply due date to be set"),
         )
-        assert self._row(store)["due_at_utc"] == "2026-06-20T20:00:00+00:00"
+        assert store.get_deadlines("us-v-x") == []
+
+    def test_mark_filed_read_before_its_add_applies(self, store, case, monkeypatch):
+        # The reply (filed 5/10) reaches the store before the order that set
+        # the deadline (filed 5/1). Main dropped the filing.
+        stub = {1: [self._add()], 2: [self._act("MARK_FILED")]}
+        syncer = self._syncer(store, monkeypatch, stub)
+        syncer.process_entry(
+            case, 100, self._numbered(2, 20, "REPLY brief filed", "2026-05-10")
+        )
+        assert store.get_deadlines("us-v-x") == []
+        syncer.process_entry(
+            case, 100, self._numbered(1, 10, "ORDER: reply due 5/31", "2026-05-01")
+        )
+        d = self._row(store)
+        assert (d["due_at_utc"], d["status"]) == ("2026-05-31T20:00:00+00:00", "met")
+        # Every entry recorded on the key is a source, in arrival order.
+        assert d["source_entry_ids"] == [2, 1]
+
+
+class TestFilingOrderReplay(_DeadlineReplayHelpers):
+    """Each deadline action is recorded with its entry, and the row is
+    rebuilt by replaying the key's actions in filing order (see
+    ``deadline_replay``). These pin the documented rules end to end."""
+
+    def test_reread_of_creating_entry_after_extension_and_filing_keeps_both(
+        self, store, case, monkeypatch
+    ):
+        stub = {
+            1: [self._add()],
+            2: [self._act("RESCHEDULE_DEADLINE", local_date="2026-06-14")],
+            3: [self._act("MARK_FILED")],
+        }
+        syncer = self._syncer(store, monkeypatch, stub)
+        syncer.process_entry(
+            case, 100, _entry(1, "ORDER: reply due 5/31", "2026-01-01")
+        )
+        syncer.process_entry(
+            case, 100, _entry(2, "ORDER: extended, reply due 6/14", "2026-01-02")
+        )
+        syncer.process_entry(case, 100, _entry(3, "REPLY filed", "2026-01-03"))
+        syncer.process_entry(
+            case, 100, _entry(1, "ORDER: due 5/31 (full)", "2026-01-01")
+        )
+        d = self._row(store)
+        assert (d["due_at_utc"], d["status"]) == ("2026-06-14T20:00:00+00:00", "met")
+        assert syncer._auto_mark_passed_stale("us-v-x") == 0
+
+    def test_entry_actions_are_recorded_in_emitted_order_with_their_position(
+        self, store, case, monkeypatch
+    ):
+        stub = {
+            7: [
+                self._act("CANCEL_DEADLINE", reason="vacated"),
+                self._add("2026-06-14", confidence="high"),
+            ]
+        }
+        syncer = self._syncer(store, monkeypatch, stub)
+        syncer.process_entry(
+            case, 100, self._numbered(7, 70, "ORDER: reply due", "2026-02-03")
+        )
+        (item,) = store.get_deadline_actions("us-v-x", self.KEY)
+        assert item["source"] == "entry"
+        assert item["entry_id"] == 7
+        assert item["court_tz"] == "America/New_York"
+        # Only the fields the replay reads are stored.
+        assert item["actions"] == [
+            {"type": "CANCEL_DEADLINE"},
+            {
+                "type": "ADD_DEADLINE",
+                "title": "Reply ISO MTD",
+                "local_date": "2026-06-14",
+            },
+        ]
+        assert item["position"] == {
+            "docket_id": 100,
+            "entry_number": 70,
+            "date_filed": "2026-02-03",
+            "docket_number": "1:25-cr-00001-X",
+            "court_id": "mad",
+        }
+
+    def test_reread_keeps_its_arrival_slot(self, store, case, monkeypatch):
+        # Two unnumbered same-day entries cannot be ordered, so arrival
+        # decides: 2 (6/14) came after 1 (5/31). Re-reading 1 keeps its
+        # first slot, so 6/14 stands.
+        stub = {1: [self._add()], 2: [self._add("2026-06-14")]}
+        syncer = self._syncer(store, monkeypatch, stub)
+        for eid in (1, 2):
+            syncer.process_entry(
+                case, 100, self._numbered(eid, None, f"ORDER {eid}: reply due")
+            )
+        first_slots = [
+            i["action_id"] for i in store.get_deadline_actions("us-v-x", self.KEY)
+        ]
+        syncer.process_entry(
+            case, 100, self._numbered(1, None, "ORDER 1: reply due (full)")
+        )
+        assert [
+            i["action_id"] for i in store.get_deadline_actions("us-v-x", self.KEY)
+        ] == first_slots
+        assert self._row(store)["due_at_utc"] == "2026-06-14T20:00:00+00:00"
+
+    def test_a_reread_that_no_longer_mentions_the_key_keeps_its_old_actions(
+        self, store, case, monkeypatch
+    ):
+        stub: dict[int, list[dict]] = {1: [self._add()]}
+        syncer = self._syncer(store, monkeypatch, stub)
+        syncer.process_entry(case, 100, _entry(1, "ORDER: reply due 5/31"))
+        stub[1] = [{"type": "IGNORE"}]
         syncer.process_entry(case, 100, _entry(1, "ORDER: reply due 5/31 (full)"))
-        assert self._row(store)["due_at_utc"] == "2026-06-20T20:00:00+00:00"
-
-    @staticmethod
-    def _second_docket(docket_number):
-        d = _docket()
-        d.update(id=200, docket_number=docket_number, absolute_url="/docket/200/x/")
-        return d
-
-    @staticmethod
-    def _entry_on(docket_id, eid, number, desc):
-        e = _entry(eid, desc)
-        e.update(docket=docket_id, entry_number=number)
-        return e
+        assert self._row(store)["due_at_utc"] == "2026-05-31T20:00:00+00:00"
+        assert len(store.get_deadline_actions("us-v-x", self.KEY)) == 1
 
     @pytest.mark.parametrize(
-        ("docket_number", "held"),
+        ("docket_number", "expected"),
         [
             # CourtListener split one PACER docket across docket ids 100 and
-            # 200: one entry numbering, so #5 (on 100) is before #7 (on 200).
-            ("1:25-cr-00001-X", True),
-            # A different PACER docket in the same court has its own
-            # numbering: same-day #5 and #7 cannot be ordered.
-            ("1:25-cr-00002-Y", False),
+            # 200: one numbering, so #5 (on 100, 6/14) was filed before #7
+            # (on 200, 5/31), although #7 was read first.
+            ("1:25-cr-00001-X", "2026-05-31T20:00:00+00:00"),
+            # Another PACER docket in the same court numbers its own
+            # entries: same-day #5 and #7 cannot be ordered, so the one read
+            # last wins.
+            ("1:25-cr-00002-Y", "2026-06-14T20:00:00+00:00"),
         ],
     )
     def test_same_day_entries_on_two_dockets_order_by_number_only_on_one_pacer_docket(
-        self, store, monkeypatch, docket_number, held
+        self, store, monkeypatch, docket_number, expected
     ):
         case2 = CaseConfig(
             case_id="us-v-x", name="US v. X", dockets=[100, 200], calendar="cyber"
         )
-        stub = {
-            11: [self._add()],
-            22: [self._act("MARK_FILED")],
-        }
+        stub = {22: [self._add()], 11: [self._add("2026-06-14")]}
         syncer = self._syncer(
             store,
             monkeypatch,
             stub,
             dockets={100: _docket(), 200: self._second_docket(docket_number)},
         )
-        syncer.process_entry(case2, 100, self._entry_on(100, 11, 5, "ORDER: due 5/31"))
-        syncer.process_entry(case2, 200, self._entry_on(200, 22, 7, "REPLY filed"))
-        assert self._row(store)["status"] == "met"
-        assert self._row(store)["decided_by"] == "entry:22"
-        stub[11] = [self._add("2026-06-14")]
         syncer.process_entry(
-            case2, 100, self._entry_on(100, 11, 5, "ORDER: due 6/14 (corrected)")
+            case2, 200, self._numbered(22, 7, "ORDER: due 5/31", docket_id=200)
         )
-        d = self._row(store)
-        if held:
-            assert d["status"] == "met"
-            assert d["due_at_utc"] == "2026-05-31T20:00:00+00:00"
-        else:
-            assert d["status"] == "pending"
-            assert d["due_at_utc"] == "2026-06-14T20:00:00+00:00"
+        syncer.process_entry(case2, 100, self._numbered(11, 5, "ORDER: due 6/14"))
+        assert self._row(store)["due_at_utc"] == expected
 
-    def _mirror_setup(self, store, monkeypatch, stub):
-        """Dockets 100 and 200 are one PACER docket split by CourtListener,
-        so entry 22 (#7 on 200) and entry 33 (#7 on 100, same day) are two
-        listings of one filing."""
+    def test_a_number_filled_in_later_orders_an_entry_whose_actions_stay(
+        self, store, case, monkeypatch
+    ):
+        # Entry 2 first arrives unnumbered (a webhook stub) and files the
+        # reply; it is recorded with no number. Its enriched re-read emits
+        # nothing for the key, so its stored actions and position stay, but
+        # the entries table now has its number (#20): read live, it sorts
+        # after #10, and the filing stands when #10 is re-read.
+        stub: dict[int, list[dict]] = {1: [self._add()], 2: [self._act("MARK_FILED")]}
+        syncer = self._syncer(store, monkeypatch, stub)
+        syncer.process_entry(case, 100, self._numbered(1, 10, "ORDER: due 5/31"))
+        syncer.process_entry(case, 100, self._numbered(2, None, "REPLY filed"))
+        stub[2] = [{"type": "IGNORE"}]
+        syncer.process_entry(case, 100, self._numbered(2, 20, "REPLY filed (full)"))
+        stub[1] = [self._add("2026-06-14")]
+        syncer.process_entry(case, 100, self._numbered(1, 10, "ORDER: due 6/14"))
+        # In filing order: ADD 6/14 (#10), then the filing (#20).
+        d = self._row(store)
+        assert (d["due_at_utc"], d["status"]) == ("2026-06-14T20:00:00+00:00", "met")
+
+    def test_verify_action_is_recorded_with_the_court_local_run_day(
+        self, store, case, monkeypatch
+    ):
+        syncer = self._syncer(store, monkeypatch, {1: [self._add()]})
+        syncer.process_entry(case, 100, _entry(1, "ORDER: reply due 5/31"))
+        # 02:00 UTC on 6/2 is still 6/1 in New York.
+        self._verify(
+            syncer,
+            case,
+            store,
+            {
+                "type": "RESCHEDULE_HEARING",
+                "local_date": "2026-06-14",
+                "local_time": "09:00",
+            },
+            datetime(2026, 6, 2, 2, 0, tzinfo=timezone.utc),
+        )
+        row = store.conn.execute(
+            "SELECT source, verify_day, actions_json FROM deadline_actions "
+            "WHERE source='verify'"
+        ).fetchone()
+        assert tuple(row) == (
+            "verify",
+            "2026-06-01",
+            '[{"type": "RESCHEDULE_DEADLINE", "local_date": "2026-06-14", '
+            '"local_time": "09:00"}]',
+        )
+        assert self._row(store)["due_at_utc"] == "2026-06-14T13:00:00+00:00"
+
+    def test_an_unchanged_replay_writes_nothing(self, store, case, monkeypatch, caplog):
+        syncer = self._syncer(store, monkeypatch, {1: [self._add()]})
+        syncer.process_entry(case, 100, _entry(1, "ORDER: reply due 5/31"))
+        store.conn.commit()
+        d = _docket()
+        store.upsert_docket_meta(
+            100, {"court_id": d["court_id"], "docket_number": d["docket_number"]}
+        )
+        group = (d["docket_number"], d["court_id"])
+        store.upsert_case_summary("us-v-x", *group, summary="s", model="m")
+        before = self._row(store)["last_updated"]
+        with caplog.at_level(logging.INFO, logger="case_calendar.sync"):
+            syncer.process_entry(case, 100, _entry(1, "ORDER: reply due 5/31 (full)"))
+        assert self._row(store)["last_updated"] == before
+        assert store.is_summary_stale("us-v-x", *group) is False
+        assert (
+            "deadline actions from entry 1 left case=us-v-x key='reply-mtd' unchanged "
+            "(same values, or filed before what decided them)"
+        ) in [r.getMessage() for r in caplog.records]
+
+    def test_a_new_source_alone_is_written_without_flagging_the_summary(
+        self, store, case, monkeypatch
+    ):
+        stub = {1: [self._add()], 2: [self._add()]}
+        syncer = self._syncer(store, monkeypatch, stub)
+        syncer.process_entry(case, 100, _entry(1, "ORDER: reply due 5/31"))
+        d = _docket()
+        store.upsert_docket_meta(
+            100, {"court_id": d["court_id"], "docket_number": d["docket_number"]}
+        )
+        group = (d["docket_number"], d["court_id"])
+        store.upsert_case_summary("us-v-x", *group, summary="s", model="m")
+        syncer.process_entry(
+            case, 100, _entry(2, "ORDER: reply due 5/31 stands", "2026-01-02")
+        )
+        assert self._row(store)["source_entry_ids"] == [1, 2]
+        assert store.is_summary_stale("us-v-x", *group) is False
+
+    def test_timezone_and_docket_stay_with_the_row(self, store, monkeypatch):
+        # A sibling docket in Los Angeles (another court) cannot touch the
+        # key; one in the same court with another zone is impossible, so the
+        # stored row's zone is changed by hand (and rebaselined) instead:
+        # the sibling's extension is read in the row's zone and the row
+        # keeps its zone and docket.
         case2 = CaseConfig(
             case_id="us-v-x", name="US v. X", dockets=[100, 200], calendar="cyber"
         )
+        stub = {
+            1: [self._add()],
+            2: [self._act("RESCHEDULE_DEADLINE", local_date="2026-06-14")],
+        }
         syncer = self._syncer(
             store,
             monkeypatch,
             stub,
-            dockets={100: _docket(), 200: self._second_docket("1:25-cr-00001-X")},
+            dockets={100: _docket(), 200: self._second_docket("1:25-cr-00002-Y")},
         )
-        return case2, syncer
+        syncer.process_entry(case2, 100, _entry(1, "ORDER: reply due 5/31"))
+        store.upsert_deadline(dict(self._row(store), timezone="America/Chicago"))
+        store.rebaseline_deadline("us-v-x", self.KEY)
+        syncer.process_entry(
+            case2,
+            200,
+            self._numbered(2, 2, "ORDER: extended, reply due 6/14", "2026-01-02", 200),
+        )
+        d = self._row(store)
+        assert (d["due_at_utc"], d["timezone"], d["docket_id"]) == (
+            "2026-06-14T21:00:00+00:00",  # 4 PM in Chicago, not New York
+            "America/Chicago",
+            100,
+        )
 
-    def test_reread_of_a_copy_of_the_decider_counts_as_the_decider(
+    def test_dates_are_read_in_the_rows_zone_when_an_earlier_entry_has_another(
         self, store, monkeypatch
     ):
+        # The row is created in San Francisco (Pacific) by entry 2. Entry 1,
+        # filed a day earlier on a docket with no court (so Eastern, the
+        # default zone, and not cross-court), is read afterwards and sorts
+        # first in the replay. Every date is still read in the row's zone,
+        # and the row keeps it.
+        case2 = CaseConfig(
+            case_id="us-v-x", name="US v. X", dockets=[100, 200], calendar="cyber"
+        )
         stub = {
-            11: [self._add()],
-            22: [self._act("MARK_FILED")],
-            33: [self._add()],
+            1: [self._act("RESCHEDULE_DEADLINE", local_date="2026-06-14")],
+            2: [self._add()],
         }
-        case2, syncer = self._mirror_setup(store, monkeypatch, stub)
-        syncer.process_entry(case2, 100, self._entry_on(100, 11, 5, "ORDER: due 5/31"))
-        syncer.process_entry(case2, 200, self._entry_on(200, 22, 7, "REPLY filed"))
-        assert self._row(store)["decided_by"] == "entry:22"
-        # The copy restates the same day: applied, so the same-day rule
-        # keeps the row met, and the decider stays the first copy.
-        syncer.process_entry(case2, 100, self._entry_on(100, 33, 7, "ORDER: due 5/31"))
-        d = self._row(store)
-        assert d["status"] == "met"
-        assert d["decided_by"] == "entry:22"
-        assert d["source_entry_ids"] == [11, 22, 33]
-        # The copy now states a new day: applied, and it takes over.
-        stub[33] = [self._add("2026-06-14")]
+        cand = _docket()
+        cand["court_id"] = "cand"
+        no_court = self._second_docket("1:25-cr-00009-Z")
+        no_court["court_id"] = None
+        syncer = self._syncer(
+            store, monkeypatch, stub, dockets={100: cand, 200: no_court}
+        )
         syncer.process_entry(
-            case2, 100, self._entry_on(100, 33, 7, "ORDER: due 6/14 (full)")
+            case2, 100, _entry(2, "ORDER: reply due 5/31", "2026-01-02")
+        )
+        syncer.process_entry(
+            case2, 200, self._numbered(1, 1, "ORDER: reply due 6/14", "2026-01-01", 200)
         )
         d = self._row(store)
-        assert d["status"] == "pending"
-        assert d["due_at_utc"] == "2026-06-14T20:00:00+00:00"
-        assert d["decided_by"] == "entry:33"
+        assert (d["due_at_utc"], d["timezone"], d["docket_id"]) == (
+            "2026-05-31T23:00:00+00:00",  # 4 PM Pacific
+            "America/Los_Angeles",
+            100,
+        )
 
-    def test_backfilled_copy_of_the_latest_filing_holds_an_older_entry(
-        self, tmp_path, monkeypatch
+    def test_a_filing_recorded_from_another_court_before_the_row_is_ignored(
+        self, store, monkeypatch
     ):
-        # A row from before decided_by whose latest source is one filing
-        # listed twice (22 and 33): the backfill records the lowest id, so
-        # a later re-read of the older entry 11 is held.
-        path = tmp_path / "x.sqlite"
+        # Docket 200 is in another court. Its MARK_FILED on the key arrives
+        # before any row exists, so the cross-court guard has nothing to
+        # compare and it is recorded; replay ignores it once court A's
+        # order creates the row.
+        case2 = CaseConfig(
+            case_id="us-v-x", name="US v. X", dockets=[100, 200], calendar="cyber"
+        )
+        stub = {1: [self._add()], 2: [self._act("MARK_FILED")]}
+        syncer = self._syncer(
+            store,
+            monkeypatch,
+            stub,
+            dockets={100: _docket(), 200: self._second_docket("9:99-cv-1", "nysd")},
+        )
+        syncer.process_entry(
+            case2, 200, self._numbered(2, 2, "REPLY filed", "2026-01-02", 200)
+        )
+        syncer.process_entry(case2, 100, _entry(1, "ORDER: reply due 5/31"))
+        assert self._row(store)["status"] == "pending"
+
+    def test_a_docket_with_no_known_court_ignores_no_recorded_action(
+        self, store, monkeypatch
+    ):
+        # Docket 200 has no court id; its filing is recorded before the row.
+        # With no court to compare, nothing is dropped as cross-court.
+        case2 = CaseConfig(
+            case_id="us-v-x", name="US v. X", dockets=[200], calendar="cyber"
+        )
+        stub = {1: [self._add()], 2: [self._act("MARK_FILED")]}
+        no_court = self._second_docket("1:25-cr-00001-X")
+        no_court["court_id"] = None
+        syncer = self._syncer(store, monkeypatch, stub, dockets={200: no_court})
+        syncer.process_entry(
+            case2, 200, self._numbered(2, 2, "REPLY filed", "2026-01-02", 200)
+        )
+        syncer.process_entry(
+            case2, 200, self._numbered(1, 1, "ORDER: reply due 5/31", docket_id=200)
+        )
+        assert self._row(store)["status"] == "met"
+
+    def test_a_frozen_baseline_leaves_the_row_alone(
+        self, store, case, monkeypatch, caplog
+    ):
+        syncer = self._syncer(store, monkeypatch, {1: [self._add("2026-06-14")]})
+        store.upsert_deadline(
+            {
+                "case_id": "us-v-x",
+                "deadline_key": self.KEY,
+                "title": "Reply",
+                "due_at_utc": "2026-05-31T20:00:00+00:00",
+                "timezone": "America/New_York",
+                "status": "met",
+                "docket_id": 100,
+                "source_entry_ids": [],
+            }
+        )
+        store.conn.execute(
+            "INSERT INTO deadline_actions (case_id, deadline_key, source, "
+            "actions_json, recorded_at, updated_at) "
+            "VALUES ('us-v-x', ?, 'baseline', '{\"frozen\": true}', 'x', 'x')",
+            (self.KEY,),
+        )
+        with caplog.at_level(logging.WARNING, logger="case_calendar.sync"):
+            syncer.process_entry(case, 100, _entry(1, "ORDER: reply due 6/14"))
+        d = self._row(store)
+        assert (d["due_at_utc"], d["status"], d["source_entry_ids"]) == (
+            "2026-05-31T20:00:00+00:00",
+            "met",
+            [],
+        )
+        assert any("frozen baseline" in r.getMessage() for r in caplog.records)
+
+    def test_a_row_written_outside_the_replay_keeps_its_fields(
+        self, store, case, monkeypatch, caplog
+    ):
+        # A filing is recorded before any row exists; then the row is
+        # written directly, without rebaseline_deadline. No recorded action
+        # creates a row, so the replay keeps the row's fields (and warns)
+        # and only adds the new source.
+        stub = {2: [self._act("MARK_FILED")], 3: [self._act("RESCHEDULE_DEADLINE")]}
+        syncer = self._syncer(store, monkeypatch, stub)
+        syncer.process_entry(case, 100, _entry(2, "REPLY filed", "2026-01-02"))
+        store.upsert_deadline(
+            {
+                "case_id": "us-v-x",
+                "deadline_key": self.KEY,
+                "title": "Reply",
+                "due_at_utc": "2026-05-31T20:00:00+00:00",
+                "timezone": "America/New_York",
+                "status": "pending",
+                "docket_id": 100,
+                "source_entry_ids": [],
+            }
+        )
+        with caplog.at_level(logging.WARNING, logger="case_calendar.sync"):
+            syncer.process_entry(
+                case, 100, _entry(3, "ORDER: reply due date stands", "2026-01-03")
+            )
+        d = self._row(store)
+        assert (d["status"], d["source_entry_ids"]) == ("pending", [3])
+        assert any(
+            "no recorded action creates the row" in r.getMessage()
+            for r in caplog.records
+        )
+
+    def test_a_row_with_no_actions_gets_a_baseline_before_its_first_action(
+        self, store, case, monkeypatch
+    ):
+        # A row written directly (as before deadline_actions existed) is
+        # given a baseline when an action first arrives, so the action
+        # replays on top of the row instead of without it.
+        syncer = self._syncer(store, monkeypatch, {1: [self._act("MARK_FILED")]})
+        store.upsert_deadline(
+            {
+                "case_id": "us-v-x",
+                "deadline_key": self.KEY,
+                "title": "Reply",
+                "due_at_utc": "2026-05-31T20:00:00+00:00",
+                "timezone": "America/New_York",
+                "status": "pending",
+                "docket_id": 100,
+                "source_entry_ids": [],
+            }
+        )
+        syncer.process_entry(case, 100, _entry(1, "REPLY filed"))
+        assert [
+            i["source"] for i in store.get_deadline_actions("us-v-x", self.KEY)
+        ] == [
+            "baseline",
+            "entry",
+        ]
+        d = self._row(store)
+        assert (d["due_at_utc"], d["status"]) == ("2026-05-31T20:00:00+00:00", "met")
+
+
+class TestDeadlinesFromBeforeRecordedActions(_DeadlineReplayHelpers):
+    """A row that existed before ``deadline_actions`` replays from a
+    baseline of its fields. Its non-latest sources, copies of them, and any
+    entry filed before one of its sources sort before the baseline and change
+    nothing; its latest-filed source (an open entry) and later entries still
+    apply."""
+
+    def _seed(self, tmp_path, monkeypatch, audit=None):
+        """A store whose row was written by the code before this table: a
+        5/31 deadline met by entry 3, from sources 1 (#1, 1/1) and 3 (#3,
+        1/3). Its actions are then deleted, as on a store from before the
+        table, and the store reopened to seed the baseline."""
+        path = tmp_path / "old.sqlite"
         store = Store(path)
-        stub = {
-            11: [self._add()],
-            22: [self._act("MARK_FILED")],
-            33: [self._act("MARK_FILED")],
-        }
-        case2, syncer = self._mirror_setup(store, monkeypatch, stub)
-        syncer.process_entry(case2, 100, self._entry_on(100, 11, 5, "ORDER: due 5/31"))
-        syncer.process_entry(case2, 100, self._entry_on(100, 33, 7, "REPLY filed"))
-        syncer.process_entry(case2, 200, self._entry_on(200, 22, 7, "REPLY filed"))
-        store.conn.execute("UPDATE deadlines SET decided_by=NULL")
+        stub = {1: [self._add()], 3: [self._act("MARK_FILED")]}
+        syncer = self._syncer(store, monkeypatch, stub)
+        syncer.process_entry(_CASE, 100, _entry(1, "ORDER: due 5/31", "2026-01-01"))
+        syncer.process_entry(_CASE, 100, _entry(3, "REPLY filed", "2026-01-03"))
+        store.conn.execute("DELETE FROM deadline_actions")
+        if audit:
+            store.conn.execute("UPDATE deadlines SET audit_notes=?", (audit,))
         store.conn.commit()
         store.close()
         store = Store(path)
+        return store, CaseSyncer(syncer.cl, store), stub
+
+    def test_a_baseline_is_seeded_with_the_latest_source_open(
+        self, tmp_path, monkeypatch
+    ):
+        store, _, _ = self._seed(tmp_path, monkeypatch)
         try:
-            assert self._row(store)["decided_by"] == "entry:22"
-            syncer = CaseSyncer(syncer.cl, store)
-            stub[11] = [self._add("2026-06-14")]
-            syncer.process_entry(
-                case2, 100, self._entry_on(100, 11, 5, "ORDER: due 6/14 (full)")
-            )
-            d = self._row(store)
-            assert d["status"] == "met"
-            assert d["due_at_utc"] == "2026-05-31T20:00:00+00:00"
+            (item,) = store.get_deadline_actions("us-v-x", self.KEY)
+            assert item["source"] == "baseline"
+            assert item["actions"]["status"] == "met"
+            assert item["actions"]["source_entry_ids"] == [1, 3]
+            assert item["actions"]["open_entry_ids"] == [3]
         finally:
             store.close()
 
-    def test_older_entry_first_read_as_a_stub_is_held_when_its_text_arrives(
-        self, store, case, monkeypatch
-    ):
-        # Entry 1 first arrives as a stub the pre-filter skips, so it never
-        # becomes a source. Entries 2 (extension) and 3 (filing) settle the
-        # row. When entry 1's text arrives it is re-read: filed before the
-        # decider (entry 3), so it is held although it is not a source.
-        stub = {
-            1: [{"type": "IGNORE"}],
-            2: [self._add("2026-06-14")],
-            3: [self._act("MARK_FILED")],
-        }
-        syncer = self._syncer(store, monkeypatch, stub)
-        syncer.process_entry(case, 100, _entry(1, "ORDER on motion"))
-        syncer.process_entry(
-            case, 100, _entry(2, "ORDER: extension granted to 6/14/2026")
-        )
-        syncer.process_entry(case, 100, _entry(3, "REPLY brief filed"))
-        stub[1] = [self._add()]
-        syncer.process_entry(case, 100, _entry(1, "ORDER: reply due 5/31 (full)"))
-        d = self._row(store)
-        assert d["status"] == "met"
-        assert d["due_at_utc"] == "2026-06-14T20:00:00+00:00"
-        assert d["source_entry_ids"] == [2, 3, 1]
-
-    def test_older_entry_not_yet_a_source_cannot_cancel(self, store, case, monkeypatch):
-        stub = {1: [{"type": "IGNORE"}], 2: [self._add("2026-06-14")]}
-        syncer = self._syncer(store, monkeypatch, stub)
-        syncer.process_entry(case, 100, _entry(1, "ORDER on motion"))
-        syncer.process_entry(case, 100, _entry(2, "ORDER: reply due 6/14/2026"))
-        stub[1] = [self._act("CANCEL_DEADLINE")]
-        syncer.process_entry(case, 100, _entry(1, "ORDER: reply vacated (full)"))
-        d = self._row(store)
-        assert d["status"] == "pending"
-        assert d["due_at_utc"] == "2026-06-14T20:00:00+00:00"
-
-    def test_reread_cannot_undo_a_verify_pass_reschedule(
-        self, store, case, monkeypatch
-    ):
-        stub = {1: [self._add()]}
-        syncer = self._syncer(store, monkeypatch, stub)
-        syncer.process_entry(case, 100, _entry(1, "ORDER: reply due by 5/31/2026"))
-        assert syncer._apply_verify_deadline_action(
-            case,
-            100,
-            "America/New_York",
-            self._row(store),
-            {"type": "RESCHEDULE_HEARING", "local_date": "2026-06-14"},
-            now=datetime(2026, 5, 20, 15, 0, tzinfo=timezone.utc),
-        )
-        assert self._row(store)["decided_by"] == "verify:2026-05-20"
-        syncer.process_entry(case, 100, _entry(1, "ORDER: reply due 5/31 (full)"))
-        d = self._row(store)
-        assert d["due_at_utc"] == "2026-06-14T20:00:00+00:00"
-        assert d["decided_by"] == "verify:2026-05-20"
-
-    def test_verify_day_is_court_local_and_ties_apply(self, store, case, monkeypatch):
-        # The verify pass runs at 02:00 UTC on 6/2: still 6/1 in the court's
-        # timezone (New York, the tz the pass is given), and 6/2 in the
-        # row's stored timezone (UTC). The recorded day is the court's.
-        stub = {
-            1: [self._add()],
-            7: [self._add("2026-06-20")],
-            8: [self._add("2026-06-21")],
-        }
-        syncer = self._syncer(store, monkeypatch, stub)
-        syncer.process_entry(
-            case, 100, _entry(1, "ORDER: reply due 5/31", date_filed="2026-05-01")
-        )
-        store.upsert_deadline(dict(self._row(store), timezone="UTC"))
-        assert syncer._apply_verify_deadline_action(
-            case,
-            100,
-            "America/New_York",
-            self._row(store),
-            {"type": "RESCHEDULE_HEARING", "local_date": "2026-06-14"},
-            now=datetime(2026, 6, 2, 2, 0, tzinfo=timezone.utc),
-        )
-        assert self._row(store)["decided_by"] == "verify:2026-06-01"
-        # Filed the day before the verify pass ran: held.
-        syncer.process_entry(
-            case, 100, _entry(7, "ORDER: reply due 6/20", date_filed="2026-05-31")
-        )
-        assert self._row(store)["due_at_utc"] == "2026-06-14T16:00:00+00:00"
-        # Filed on the day it ran: cannot be ordered, so it applies.
-        syncer.process_entry(
-            case, 100, _entry(8, "ORDER: reply due 6/21", date_filed="2026-06-01")
-        )
-        d = self._row(store)
-        assert d["due_at_utc"] == "2026-06-21T16:00:00+00:00"
-        assert d["decided_by"] == "entry:8"
-
-    def test_dateless_reschedule_does_not_become_the_decider(
-        self, store, case, monkeypatch
-    ):
-        # Entry 2 (later) only restates notes. It sets no date, so entry 1
-        # stays the decider and its corrected re-read applies.
-        stub = {
-            1: [self._add()],
-            2: [self._act("RESCHEDULE_DEADLINE", notes="schedule stands")],
-        }
-        syncer = self._syncer(store, monkeypatch, stub)
-        syncer.process_entry(case, 100, _entry(1, "ORDER: reply due"))
-        syncer.process_entry(case, 100, _entry(2, "ORDER: briefing schedule stands"))
-        assert self._row(store)["decided_by"] == "entry:1"
-        stub[1] = [self._add("2026-06-05")]
-        syncer.process_entry(case, 100, _entry(1, "ORDER: reply due 6/5 (full)"))
-        d = self._row(store)
-        assert d["status"] == "pending"
-        assert d["due_at_utc"] == "2026-06-05T20:00:00+00:00"
-        assert d["decided_by"] == "entry:1"
-
-    def test_later_restating_entry_becomes_the_decider(self, store, case, monkeypatch):
-        # Entry 5 restates the date entry 1 set; it is filed later, so it
-        # becomes the decider without changing anything. Entry 3, filed
-        # between them but delivered last, is then held.
-        stub = {
-            1: [self._add()],
-            5: [self._add()],
-            3: [self._add("2026-06-14")],
-        }
-        syncer = self._syncer(store, monkeypatch, stub)
-        syncer.process_entry(case, 100, _entry(1, "ORDER: reply due 5/31"))
-        syncer.process_entry(case, 100, _entry(5, "ORDER: reply still due 5/31"))
-        assert self._row(store)["decided_by"] == "entry:5"
-        syncer.process_entry(case, 100, _entry(3, "ORDER: reply due 6/14"))
-        d = self._row(store)
-        assert d["due_at_utc"] == "2026-05-31T20:00:00+00:00"
-        assert d["decided_by"] == "entry:5"
-
-    def test_unordered_entry_applies_and_takes_over_only_when_it_changes_something(
-        self, store, case, monkeypatch
-    ):
-        # Entries 50 and 60 have no entry number (unnumbered minute
-        # entries) and share entry 1's filing day: neither can be ordered
-        # against the decider.
-        stub = {
-            1: [self._add()],
-            50: [self._add("2026-06-14")],
-            60: [self._add("2026-06-14")],
-        }
-        syncer = self._syncer(store, monkeypatch, stub)
-        syncer.process_entry(case, 100, _entry(1, "ORDER: reply due 5/31"))
-        syncer.process_entry(case, 100, self._numbered(50, None, "ORDER: due 6/14"))
-        d = self._row(store)
-        assert d["due_at_utc"] == "2026-06-14T20:00:00+00:00"
-        assert d["decided_by"] == "entry:50"
-        syncer.process_entry(
-            case, 100, self._numbered(60, None, "ORDER: reply due 6/14 (restated)")
-        )
-        assert self._row(store)["decided_by"] == "entry:50"
-
-    def test_held_action_of_an_unknown_deadline_type_is_held(
-        self, store, case, monkeypatch
-    ):
-        stub = {
-            3: [self._add()],
-            1: [self._act("EXTEND_DEADLINE", local_date="2026-06-30")],
-        }
-        syncer = self._syncer(store, monkeypatch, stub)
-        syncer.process_entry(
-            case, 100, _entry(3, "ORDER: reply due 5/31", date_filed="2026-02-01")
-        )
-        syncer.process_entry(
-            case, 100, _entry(1, "ORDER: reply deadline extended to 6/30/2026")
-        )
-        d = self._row(store)
-        assert d["due_at_utc"] == "2026-05-31T20:00:00+00:00"
-        assert d["source_entry_ids"] == [3, 1]
-
-    def test_held_entry_is_added_to_sources_without_flagging_summary(
-        self, store, case, monkeypatch
-    ):
-        stub = {3: [self._add(notes="reply due")], 1: [self._add("2026-06-14")]}
-        syncer = self._syncer(store, monkeypatch, stub)
-        syncer.process_entry(
-            case, 100, _entry(3, "ORDER: reply due 5/31", date_filed="2026-02-01")
-        )
-        d = _docket()
-        group = (d["docket_number"], d["court_id"])
-        store.upsert_case_summary("us-v-x", *group, summary="s", model="m")
-        assert store.is_summary_stale("us-v-x", *group) is False
-        before = self._row(store)
-        syncer.process_entry(case, 100, _entry(1, "ORDER: reply due 6/14"))
-        after = self._row(store)
-        assert after["source_entry_ids"] == [3, 1]
-        assert store.is_summary_stale("us-v-x", *group) is False
-        for field in ("title", "notes", "status", "due_at_utc", "decided_by"):
-            assert after[field] == before[field]
-
-    def _seed_unordered_decider(self, store, case, monkeypatch):
-        """Entry 3 sets the row; entry 8 (later, a date-less note) and
-        entry 9 (later, the filing) follow, so entry 9 is the decider and
-        entry 3 is filed before both other sources."""
-        stub = {
-            3: [self._add()],
-            8: [self._act("RESCHEDULE_DEADLINE", notes="schedule stands")],
-            9: [self._act("MARK_FILED")],
-        }
-        syncer = self._syncer(store, monkeypatch, stub)
-        syncer.process_entry(case, 100, _entry(3, "ORDER: reply due 5/31"))
-        syncer.process_entry(case, 100, _entry(8, "ORDER: briefing schedule stands"))
-        syncer.process_entry(case, 100, _entry(9, "REPLY brief filed"))
-        assert self._row(store)["decided_by"] == "entry:9"
-        stub[3] = [self._add("2026-06-14")]
-        return syncer
-
-    def _assert_reread_of_3_applies(self, store, case, syncer):
-        syncer.process_entry(case, 100, _entry(3, "ORDER: due 6/14 (corrected)"))
-        d = self._row(store)
-        assert d["status"] == "pending"
-        assert d["due_at_utc"] == "2026-06-14T20:00:00+00:00"
-        assert d["decided_by"] == "entry:3"
-
-    def test_decider_without_an_entry_number_is_unordered(
-        self, store, case, monkeypatch
-    ):
-        syncer = self._seed_unordered_decider(store, case, monkeypatch)
-        store.conn.execute("UPDATE entries SET entry_number=NULL WHERE entry_id=9")
-        self._assert_reread_of_3_applies(store, case, syncer)
-
-    def test_deleted_decider_entry_is_unordered(self, store, case, monkeypatch):
-        syncer = self._seed_unordered_decider(store, case, monkeypatch)
-        store.conn.execute("DELETE FROM entries WHERE entry_id=9")
-        self._assert_reread_of_3_applies(store, case, syncer)
-
     @pytest.mark.parametrize(
-        "stored", ["unknown", "garbage", "entry:", "verify:2026-02-30", 42, b"entry:9"]
+        ("eid", "date_filed", "actions", "expected"),
+        [
+            # A re-read of the older source: before the baseline, no change.
+            (1, "2026-01-01", "add614", ("2026-05-31T20:00:00+00:00", "met")),
+            # A never-seen entry filed between the sources: no change (the
+            # documented limit: it may have been an extension).
+            (2, "2026-01-02", "add614", ("2026-05-31T20:00:00+00:00", "met")),
+            # The latest source re-read with a correction: applies.
+            (3, "2026-01-03", "add614", ("2026-06-14T20:00:00+00:00", "pending")),
+            # A new entry filed after every source: applies.
+            (4, "2026-01-04", "cancel", ("2026-05-31T20:00:00+00:00", "cancelled")),
+        ],
     )
-    def test_unknown_or_unreadable_decider_is_unordered(
-        self, store, case, monkeypatch, stored
+    def test_what_still_applies_after_the_baseline(
+        self, tmp_path, monkeypatch, eid, date_filed, actions, expected
     ):
-        syncer = self._seed_unordered_decider(store, case, monkeypatch)
-        store.conn.execute("UPDATE deadlines SET decided_by=?", (stored,))
-        self._assert_reread_of_3_applies(store, case, syncer)
+        store, syncer, stub = self._seed(tmp_path, monkeypatch)
+        try:
+            stub[eid] = (
+                [self._add("2026-06-14")]
+                if actions == "add614"
+                else [self._act("CANCEL_DEADLINE")]
+            )
+            syncer.process_entry(
+                _CASE, 100, _entry(eid, "ORDER: reply due (new text)", date_filed)
+            )
+            d = self._row(store)
+            assert (d["due_at_utc"], d["status"]) == expected
+        finally:
+            store.close()
+
+    def test_a_row_the_verify_pass_changed_has_no_open_source(
+        self, tmp_path, monkeypatch
+    ):
+        store, syncer, stub = self._seed(
+            tmp_path, monkeypatch, audit="[verify-pass] Extended per #9"
+        )
+        try:
+            (item,) = store.get_deadline_actions("us-v-x", self.KEY)
+            assert item["actions"]["open_entry_ids"] == []
+            stub[3] = [self._add("2026-06-14")]
+            syncer.process_entry(
+                _CASE, 100, _entry(3, "ORDER: reply due (new)", "2026-01-03")
+            )
+            assert self._row(store)["status"] == "met"
+        finally:
+            store.close()
 
 
 class TestConditionalDeadline:
@@ -8661,6 +8925,38 @@ class TestHealKeyDerivedTitles:
             == "Government Status Report"
         )
 
+    def test_healed_deadline_title_survives_the_next_replay(
+        self, store, case, monkeypatch
+    ):
+        # A row built by sync from an ADD whose title is the old humanized
+        # key. The heal rewrites the title and rebaselines the row, so a
+        # later entry's action replays on top of the healed title instead of
+        # restoring "Govt Status Report" from the recorded ADD.
+        make_llm_stub(
+            monkeypatch,
+            by_entry={
+                1: [
+                    {
+                        "type": "ADD_DEADLINE",
+                        "deadline_key": "govt-status-report",
+                        "title": "Govt Status Report",
+                        "local_date": "2026-06-01",
+                    }
+                ],
+                2: [{"type": "MARK_FILED", "deadline_key": "govt-status-report"}],
+            },
+        )
+        syncer = CaseSyncer(FakeCourtListener(dockets={100: _docket()}), store)
+        syncer.process_entry(case, 100, _entry(1, "ORDER: status report due 6/1"))
+        assert [c["key"] for c in heal_key_derived_titles(store, apply=True)] == [
+            "govt-status-report"
+        ]
+        syncer.process_entry(
+            case, 100, _entry(2, "STATUS REPORT filed, due 6/1", "2026-01-02")
+        )
+        d = must(store.get_deadline("us-v-x", "govt-status-report"))
+        assert (d["title"], d["status"]) == ("Government Status Report", "met")
+
     def test_leaves_explicit_deadline_title_alone(self, store):
         self._d(
             store,
@@ -8734,6 +9030,19 @@ class TestHealDriftedDeadlineKeys:
             sources=[2, 3],
             did=101,
         )
+        # Both keys have recorded actions (as rows written by sync do).
+        for key, eid in (
+            ("transcript-release-lytvynenko-12-17", 1),
+            ("transcript-release-lytvynenko-12-17-2", 3),
+        ):
+            store.record_entry_deadline_actions(
+                "us-v-x",
+                key,
+                entry_id=eid,
+                docket_id=100,
+                actions=[{"type": "RESCHEDULE_DEADLINE", "notes": "n"}],
+                court_tz="America/Chicago",
+            )
         changes = heal_drifted_deadline_keys(store, apply=True)
         assert [c["action"] for c in changes] == ["delete"]
         keys = {d["deadline_key"] for d in store.get_deadlines("us-v-x")}
@@ -8742,6 +9051,21 @@ class TestHealDriftedDeadlineKeys:
         assert survivor["title"] == "Release of Transcript Restriction (12/17/2025)"
         assert survivor["source_entry_ids"] == [1, 2, 3]
         assert "[heal-drift]" in (survivor["audit_notes"] or "")
+        # The merged-away key's actions are gone, and the survivor's history
+        # is one baseline of the healed row (its merged sources included).
+        assert (
+            store.get_deadline_actions(
+                "us-v-x", "transcript-release-lytvynenko-12-17-2"
+            )
+            == []
+        )
+        (base,) = store.get_deadline_actions(
+            "us-v-x", "transcript-release-lytvynenko-12-17"
+        )
+        assert (base["source"], base["actions"]["source_entry_ids"]) == (
+            "baseline",
+            [1, 2, 3],
+        )
 
     def test_base_adopts_better_title_when_key_derived(self, store):
         # base is key-derived, the -N sibling has the explicit title -> adopt it.
@@ -8797,8 +9121,14 @@ class TestHealDriftedDeadlineKeys:
             did=101,
             audit="[dedupe] Absorbed sibling key(s) exhibit-filing-deadline: same slot",
         )
-        drifted = must(store.get_deadline("us-v-x", "exhibit-filing-deadline-2"))
-        store.upsert_deadline(dict(drifted, decided_by="entry:4"))
+        store.record_entry_deadline_actions(
+            "us-v-x",
+            "exhibit-filing-deadline-2",
+            entry_id=4,
+            docket_id=101,
+            actions=[{"type": "RESCHEDULE_DEADLINE", "notes": "n"}],
+            court_tz="America/Chicago",
+        )
         changes = heal_drifted_deadline_keys(store, apply=True)
         assert [c["action"] for c in changes] == ["rename"]
         keys = {d["deadline_key"] for d in store.get_deadlines("us-v-x")}
@@ -8808,8 +9138,12 @@ class TestHealDriftedDeadlineKeys:
         # Deadline keys are freeform -> plain humanization (no name stripping).
         assert survivor["title"] == "Exhibit Filing Deadline"
         assert survivor["source_entry_ids"] == [3, 4]
-        # The row's decider moves with it.
-        assert survivor["decided_by"] == "entry:4"
+        # The old key's actions are gone and the renamed row starts from a
+        # baseline of itself.
+        assert store.get_deadline_actions("us-v-x", "exhibit-filing-deadline-2") == []
+        (base,) = store.get_deadline_actions("us-v-x", "exhibit-filing-deadline")
+        assert base["source"] == "baseline"
+        assert base["actions"]["title"] == "Exhibit Filing Deadline"
 
     def test_rename_dry_run_does_not_mutate(self, store):
         # Signal 1 in dry-run: the rename is reported but not written.

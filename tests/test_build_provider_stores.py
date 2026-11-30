@@ -354,6 +354,32 @@ def test_copy_store_makes_readonly_source_writable(tmp_path):
     con.close()
 
 
+def test_clear_derived_clears_recorded_deadline_actions(tmp_path):
+    # Without deadline_actions in DERIVED_TABLES, a rebuild's first action on
+    # a key would replay the previous build's recorded actions.
+    from case_calendar.store import Store
+    from case_calendar.sync import CaseConfig
+
+    store = Store(tmp_path / "s.sqlite")
+    try:
+        for case_id in ("in-scope", "other"):
+            store.record_entry_deadline_actions(
+                case_id,
+                "k",
+                entry_id=1,
+                docket_id=1,
+                actions=[{"type": "MARK_FILED"}],
+                court_tz="UTC",
+            )
+        mod._clear_derived(
+            store, [CaseConfig(case_id="in-scope", name="X", dockets=[1], calendar="c")]
+        )
+        assert store.get_deadline_actions("in-scope", "k") == []
+        assert len(store.get_deadline_actions("other", "k")) == 1
+    finally:
+        store.close()
+
+
 def test_ollama_not_in_default_built_set():
     # The committed default comparison set stays the three hosted providers —
     # a clean `--validate` / `--fake` run can't assume a local server.

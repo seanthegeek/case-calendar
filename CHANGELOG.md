@@ -12,67 +12,84 @@ adheres to [Semantic Versioning][semver].
 
 ### Fixed
 
-- **Re-reading an older docket entry no longer undoes a later decision
-  about a deadline.** When sync read an entry again (its text changed
-  because a PDF became available, or a clerk edited it), the deadline it set
-  was re-added and written back as "pending": a met deadline became pending
-  and the automatic past-due sweep then marked it "passed", and an older
-  order could move an extended deadline back to its first date, cancel a
-  deadline a later order had reset, or mark a newer obligation met. A later
-  order restating the same due day also reset a met deadline to pending.
+- **A deadline now ends up as the court's filings, read in filing order,
+  say it should, whatever order sync reads them in.** When sync read an
+  entry again (its text changed because a PDF became available, or a clerk
+  edited it), the deadline it set was written back as "pending": a met
+  deadline became pending and the automatic past-due sweep then marked it
+  "passed". An older order read late could also move an extended deadline
+  back to its first date, cancel a deadline a later order had reset, or mark
+  a newer obligation met, and a filing read before the order that set its
+  deadline was dropped.
 
-  Each deadline now records its *decider*: the docket entry, or the
-  court-local day of the verify-pass run, that last set its due date or
-  status (a new `deadlines.decided_by` column). Then:
+  Every deadline action is now recorded with the docket entry that produced
+  it, in a new `deadline_actions` table. Whenever an action arrives, the
+  deadline is rebuilt by replaying all of its recorded actions in the order
+  the court filed them: by filing date, then, on the same day, by entry
+  number on the same PACER docket in the same court. A re-read replaces that
+  entry's recorded actions; a key the re-read no longer mentions keeps its
+  old ones. Then:
 
-  - **An action from an entry filed before the decider is held.** It
-    changes nothing except adding the entry to the deadline's source
-    entries, so the verify pass sees its text. "Filed before" means an
-    earlier filing date, or, on the same day, a lower entry number on the
-    same PACER docket in the same court. When CourtListener lists one
-    filing under two docket ids of the same PACER docket (same court, day
-    and entry number), the two copies count as one entry. A change made by
-    the verify pass holds actions from entries filed before the day it ran.
-  - **Every other action applies as before, except that a re-added
-    deadline keeps its status when its due date did not change.** "Met"
-    stays met when the court-local due day is the same (a new time on that
-    day is saved), and "passed" stays passed only when the due time is
-    exactly the same. Anything else returns to "pending", including a
-    cancelled deadline that an applied add or reschedule sets again.
-  - **An applied action becomes the decider** when it changes the due date
-    or status, or when it states them (an add, cancel, or mark-filed, or a
-    reschedule that gives a date) and its entry is known to be filed after
-    the current decider, or the current decider is unknown. A reschedule
-    without a date never becomes the decider.
+  - Restating a met deadline's court-local due day (a new time on that day
+    included) keeps it met; any other date returns it to "pending", and a
+    cancelled deadline set again is revived. A "passed" deadline that the
+    replay would return to "pending" at the identical due time stays
+    passed.
+  - A filing (MARK_FILED) or a cancel without a date that is read before
+    the order setting its deadline is recorded, and applies once the order
+    arrives.
+  - A verify-pass change is placed after every action recorded before it.
+    An entry read after the change follows it too, unless the court filed
+    it before an entry recorded before the change.
+  - The title, notes, significance and type take the last non-empty value
+    in filing order, not in reading order. A filing writes no text and a
+    cancel writes only notes.
+  - **Changed:** a reschedule without a date now changes only the text. It
+    no longer revives a cancelled deadline or returns a met one to
+    "pending", and on a key with no deadline it no longer creates a
+    date-less pending one.
 
   Limits:
 
-  - An action from an entry that cannot be ordered against the decider
-    applies, so it can still move a deadline back. That covers same-day
-    entries on different PACER dockets, a same-day pair where either entry
-    has no entry number (624 of the 3,738 entries in the maintainer's store
-    have none), an entry with no filing date or a decider entry no longer
-    in the store, and an entry filed on the day the verify pass ran.
-  - Existing deadlines get a one-time guess when the store is first opened
-    with this version, and keep it: a deadline with a verify-pass line in
-    its audit notes gets the UTC day it was last updated, which is no
-    earlier than the run, so it also holds entries filed between the run
-    and that day; otherwise the source entry filed after all its other
-    source entries (the lowest entry id when that filing is listed under
-    two docket ids); otherwise `unknown`, under which every action applies
-    until one becomes the decider. In the maintainer's store that gave 27
-    verify days, 480 entries, and 2 unknown, of 509 deadlines; both unknown
-    rows have an entry with no entry number on their latest filing day.
-  - A held entry writes nothing, not even its notes. An entry that is not
-    held, including the decider's own re-read, rewrites the notes as
-    before, even over notes from a later entry that set neither the date
-    nor the status.
-  - Hearings have the same behaviour and are left for a follow-up.
+  - Entries that cannot be ordered against each other keep the order sync
+    read them in: same-day entries on different PACER dockets, a same-day
+    pair where either entry has no entry number (624 of the 3,738 entries
+    in the maintainer's store have none), and an entry with no filing date.
+  - Deadlines that exist when the store is upgraded have no recorded
+    actions, so each gets one *baseline* holding its current fields. After
+    it, a re-read of one of its older source entries (or of a copy of one
+    listed under another docket id) changes nothing, and neither does an
+    entry first read after the upgrade that the court filed before one of
+    its source entries — a late extension of such a deadline is lost. A
+    re-read of its latest-filed source still applies, and so do entries
+    filed after all its sources. A deadline the verify pass changed, or
+    whose latest source cannot be told, has no source whose re-read
+    applies. On a copy of the maintainer's store: 509 deadlines, 480 with
+    a latest source, 29 without (27 changed by the verify pass, and 2
+    whose latest filing day includes an entry with no entry number).
+  - A verify-pass change rests on docket text that may not be among the
+    recorded actions. An entry read after the change that the court filed
+    after every entry recorded before it is placed after the change and
+    overrides it, even when the court filed it before the text the verify
+    pass acted on.
+  - The drift heal and the title heal reset a deadline's recorded actions
+    to one baseline of the healed row.
+  - A deadline whose fields could not be read at the upgrade gets a frozen
+    baseline: later actions are recorded but never change it, and a
+    WARNING names it. A recorded action that cannot be replayed (a
+    malformed stored value, a date in an unknown time zone) is skipped
+    with a WARNING.
+  - Hearings have the same reading-order behaviour and are left for a
+    follow-up.
 
-  **Back up the store before upgrading:** the column is added and filled
-  the first time the new version opens the store. Stop `sync` and `serve`,
-  then run `sqlite3 data/case-calendar.sqlite "PRAGMA wal_checkpoint(TRUNCATE)"`
-  and copy the file, or copy the `-wal` and `-shm` files along with it.
+  **Back up the store before upgrading:** the table is created and the
+  baselines are written the first time the new version opens the store.
+  Stop `sync` and `serve`, then run
+  `sqlite3 data/case-calendar.sqlite "PRAGMA wal_checkpoint(TRUNCATE)"` and
+  copy the file, or copy the `-wal` and `-shm` files along with it. There
+  is no downgrade path: an older version would change deadlines without
+  recording actions, and the next replay would undo those changes. To go
+  back, restore the backup.
 
 - **Reconcile tests no longer depend on today's date.** Two
   `TestReconcilePendingDocuments` tests compared a "last checked" time

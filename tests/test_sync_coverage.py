@@ -598,10 +598,10 @@ class TestMarkHeldUnknownKeyNoLocalDate:
 
 
 class TestApplyDeadlineActionEntryAlreadyInSources:
-    """``_apply_deadline_action`` builds ``prev_sources`` from the existing
-    row's source list and appends the current entry. When the entry is
-    already in that list (re-process of the same entry against the same
-    deadline), the append is skipped — branch ``1677->1679``."""
+    """``CaseSyncer._materialise_deadline`` keeps the existing row's source
+    list and appends the current entry. When the entry is already in that
+    list (re-process of the same entry against the same deadline), the
+    append is skipped."""
 
     def test_reprocessing_same_entry_does_not_duplicate_source_id(
         self,

@@ -651,7 +651,7 @@ class TestNormalizeActionCategory:
         # Defensive: an action with no `type` field at all (shouldn't
         # happen in practice) is passed through unchanged so the
         # downstream "action without hearing_key" / "no type" handling
-        # in _apply_action / _apply_deadline_action fires the same way
+        # in _apply_action / _validate_deadline_action fires the same way
         # it always did.
         assert _normalize_action_category({"deadline_key": "x"}) == {
             "deadline_key": "x"

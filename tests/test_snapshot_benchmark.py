@@ -33,7 +33,7 @@ def _make_store(path: Path, *, with_stub_entry: bool = True) -> None:
         "recap_documents TEXT, processed_at TEXT)"
     )
     conn.execute("CREATE TABLE dockets (docket_id INTEGER)")
-    for t in ("hearings", "deadlines", "case_summaries"):
+    for t in ("hearings", "deadlines", "deadline_actions", "case_summaries"):
         conn.execute(f"CREATE TABLE {t} (id INTEGER PRIMARY KEY)")
         conn.executemany(f"INSERT INTO {t} (id) VALUES (?)", [(i,) for i in range(3)])
     if with_stub_entry:
@@ -139,9 +139,14 @@ def test_clear_model_output_tables_empties_outputs_keeps_inputs(tmp_path):
     p = tmp_path / "s.sqlite"
     _make_store(p)
     cleared = snap._clear_model_output_tables(p)
-    assert set(cleared) == {"hearings", "deadlines", "case_summaries"}
+    assert set(cleared) == {
+        "hearings",
+        "deadlines",
+        "deadline_actions",
+        "case_summaries",
+    }
     conn = sqlite3.connect(p)
-    for t in ("hearings", "deadlines", "case_summaries"):
+    for t in ("hearings", "deadlines", "deadline_actions", "case_summaries"):
         assert conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] == 0
     assert conn.execute("SELECT COUNT(*) FROM entries").fetchone()[0] == 1  # input kept
 

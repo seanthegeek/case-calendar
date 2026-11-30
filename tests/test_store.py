@@ -1,4 +1,8 @@
+import json
+import logging
 import sqlite3
+from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -1173,39 +1177,6 @@ class TestDeadlines:
         assert rows[0]["title"] == "Govt response to MTD"
         assert rows[0]["source_entry_ids"] == [1]
         assert rows[0]["status"] == "pending"
-
-    def test_new_row_without_a_decider_is_unknown(self, store: Store):
-        store.upsert_deadline(_deadline())
-        assert (
-            must(store.get_deadline("anthropic-v-dow", "govt-response-mtd"))[
-                "decided_by"
-            ]
-            == "unknown"
-        )
-
-    def test_missing_or_none_decider_keeps_the_stored_value(self, store: Store):
-        store.upsert_deadline(_deadline(decided_by="entry:5"))
-        store.upsert_deadline(_deadline(title="Renamed"))
-        store.upsert_deadline(_deadline(title="Renamed again", decided_by=None))
-        d = must(store.get_deadline("anthropic-v-dow", "govt-response-mtd"))
-        assert d["title"] == "Renamed again"
-        assert d["decided_by"] == "entry:5"
-        store.upsert_deadline(_deadline(decided_by="verify:2026-06-01"))
-        d = must(store.get_deadline("anthropic-v-dow", "govt-response-mtd"))
-        assert d["decided_by"] == "verify:2026-06-01"
-
-    @pytest.mark.parametrize(
-        "value", ["garbage", "entry:0", "entry:9223372036854775808", 7, b"entry:5"]
-    )
-    def test_decider_that_does_not_parse_is_stored_as_unknown(
-        self, store: Store, value
-    ):
-        store.upsert_deadline(_deadline(decided_by="entry:5"))
-        store.upsert_deadline(_deadline(decided_by=value))
-        row = store.conn.execute(
-            "SELECT decided_by, typeof(decided_by) AS t FROM deadlines"
-        ).fetchone()
-        assert (row["decided_by"], row["t"]) == ("unknown", "text")
 
     def test_upsert_overwrites_due_at_utc(self, store: Store):
         store.upsert_deadline(_deadline())
@@ -2514,8 +2485,9 @@ class TestPruneHelpers:
             "entries": 1,
             "hearings": 1,
             "deadlines": 1,
-            "case_summaries": 1,
             "dockets": 1,
+            "deadline_actions": 0,
+            "case_summaries": 1,
         }
 
     def test_count_docket_rows_unknown_id_is_all_zero(self, store: Store):
@@ -2523,8 +2495,9 @@ class TestPruneHelpers:
             "entries": 0,
             "hearings": 0,
             "deadlines": 0,
-            "case_summaries": 0,
             "dockets": 0,
+            "deadline_actions": 0,
+            "case_summaries": 0,
         }
 
     def test_delete_docket_removes_every_referenced_row(self, store: Store):
@@ -2535,8 +2508,9 @@ class TestPruneHelpers:
             "entries": 1,
             "hearings": 1,
             "deadlines": 1,
-            "case_summaries": 1,
             "dockets": 1,
+            "deadline_actions": 0,
+            "case_summaries": 1,
         }
         # Sibling docket 200 untouched.
         assert store.list_all_docket_ids() == [200]
@@ -2544,8 +2518,9 @@ class TestPruneHelpers:
             "entries": 0,
             "hearings": 0,
             "deadlines": 0,
-            "case_summaries": 0,
             "dockets": 0,
+            "deadline_actions": 0,
+            "case_summaries": 0,
         }
         # Tx commits inside delete_docket — close+reopen still shows the
         # deletion (catches a "forgot to commit" regression).
@@ -3164,3 +3139,557 @@ class TestStubBodyRepairHelpers:
         )
         row = store.conn.execute("SELECT description FROM entries").fetchone()
         assert row["description"] == "ORIGINAL"
+
+
+# --- recorded deadline actions and baselines (deadline_replay) ---
+
+
+def _record(store: Store, key="govt-response-mtd", entry_id=5, **over) -> None:
+    kwargs: dict[str, Any] = {
+        "entry_id": entry_id,
+        "docket_id": 72380208,
+        "actions": [{"type": "MARK_FILED"}],
+        "court_tz": "America/New_York",
+        "date_filed": "2026-05-01",
+        "entry_number": 7,
+        "docket_number": "1:26-cv-01996",
+        "court_id": "cand",
+    }
+    kwargs.update(over)
+    store.record_entry_deadline_actions("anthropic-v-dow", key, **kwargs)
+
+
+class TestDeadlineActions:
+    def test_record_and_read_back(self, store: Store):
+        _record(store)
+        store.record_verify_deadline_action(
+            "anthropic-v-dow",
+            "govt-response-mtd",
+            {"type": "CANCEL_DEADLINE"},
+            court_tz="America/New_York",
+            verify_day="2026-06-01",
+        )
+        entry, verify = store.get_deadline_actions(
+            "anthropic-v-dow", "govt-response-mtd"
+        )
+        assert entry == {
+            "action_id": entry["action_id"],
+            "source": "entry",
+            "entry_id": 5,
+            "entry_docket_id": 72380208,
+            # No entries / dockets rows: the stored position.
+            "position": {
+                "docket_id": 72380208,
+                "entry_number": 7,
+                "date_filed": "2026-05-01",
+                "docket_number": "1:26-cv-01996",
+                "court_id": "cand",
+            },
+            "actions": [{"type": "MARK_FILED"}],
+            "court_tz": "America/New_York",
+        }
+        assert verify["action_id"] > entry["action_id"]
+        assert (verify["source"], verify["position"], verify["actions"]) == (
+            "verify",
+            None,
+            [{"type": "CANCEL_DEADLINE"}],
+        )
+        assert store.get_deadline_actions("anthropic-v-dow", "other-key") == []
+
+    def test_live_entry_and_docket_values_win_over_the_stored_ones(self, store: Store):
+        _record(store, entry_number=None, date_filed=None, court_id=None)
+        store.mark_entry(
+            72380208, 5, "x", "fp", date_filed="2026-05-02", entry_number=9
+        )
+        store.upsert_docket_meta(72380208, {"court_id": "dcd", "docket_number": None})
+        (item,) = store.get_deadline_actions("anthropic-v-dow", "govt-response-mtd")
+        assert item["position"] == {
+            "docket_id": 72380208,
+            "entry_number": 9,
+            "date_filed": "2026-05-02",
+            # A NULL docket number on the docket row falls back to the stored one.
+            "docket_number": "1:26-cv-01996",
+            "court_id": "dcd",
+        }
+
+    def test_a_reread_replaces_actions_in_place_and_keeps_known_positions(
+        self, store: Store
+    ):
+        _record(store)
+        _record(store, key="other", entry_id=6)
+        (first,) = store.get_deadline_actions("anthropic-v-dow", "govt-response-mtd")
+        _record(
+            store,
+            actions=[{"type": "CANCEL_DEADLINE"}],
+            court_tz="America/Chicago",
+            date_filed=None,
+            entry_number=None,
+        )
+        (again,) = store.get_deadline_actions("anthropic-v-dow", "govt-response-mtd")
+        assert again["action_id"] == first["action_id"]
+        assert again["actions"] == [{"type": "CANCEL_DEADLINE"}]
+        assert again["court_tz"] == "America/Chicago"
+        assert again["position"] == first["position"]
+
+    @pytest.mark.parametrize("raw", ["not json", "[" * 100_000 + "]" * 100_000])
+    def test_undecodable_actions_read_as_none(self, store: Store, raw):
+        _record(store)
+        store.conn.execute("UPDATE deadline_actions SET actions_json=?", (raw,))
+        (item,) = store.get_deadline_actions("anthropic-v-dow", "govt-response-mtd")
+        assert item["actions"] is None
+
+    def test_delete_deadline_deletes_its_actions(self, store: Store):
+        store.upsert_deadline(_deadline())
+        _record(store)
+        _record(store, key="other")
+        assert store.delete_deadline("anthropic-v-dow", "govt-response-mtd") == 1
+        assert store.get_deadline_actions("anthropic-v-dow", "govt-response-mtd") == []
+        assert len(store.get_deadline_actions("anthropic-v-dow", "other")) == 1
+
+    def test_ensure_baseline_seeds_only_a_row_with_no_actions(self, store: Store):
+        store.ensure_deadline_baseline("anthropic-v-dow", "govt-response-mtd")
+        assert store.get_deadline_actions("anthropic-v-dow", "govt-response-mtd") == []
+        store.upsert_deadline(_deadline(status="met"))
+        store.ensure_deadline_baseline("anthropic-v-dow", "govt-response-mtd")
+        store.ensure_deadline_baseline("anthropic-v-dow", "govt-response-mtd")
+        (item,) = store.get_deadline_actions("anthropic-v-dow", "govt-response-mtd")
+        assert item["source"] == "baseline"
+        assert item["court_tz"] == "America/New_York"
+        assert item["actions"] == {
+            "title": "Govt response to MTD",
+            "due_at_utc": "2026-05-24T21:00:00+00:00",
+            "status": "met",
+            "notes": None,
+            "significance": "major",
+            "deadline_type": "response",
+            "timezone": "America/New_York",
+            "docket_id": 72380208,
+            "source_entry_ids": [1],
+            "open_entry_ids": [1],
+            "frozen": False,
+        }
+
+    def test_rebaseline_replaces_every_action_with_a_baseline_of_the_row(
+        self, store: Store
+    ):
+        store.upsert_deadline(_deadline())
+        _record(store)
+        store.ensure_deadline_baseline("anthropic-v-dow", "govt-response-mtd")
+        store.upsert_deadline(_deadline(title="Healed"))
+        store.rebaseline_deadline("anthropic-v-dow", "govt-response-mtd")
+        (item,) = store.get_deadline_actions("anthropic-v-dow", "govt-response-mtd")
+        assert (item["source"], item["actions"]["title"]) == ("baseline", "Healed")
+        # A missing row just loses its actions.
+        _record(store, key="gone")
+        store.rebaseline_deadline("anthropic-v-dow", "gone")
+        assert store.get_deadline_actions("anthropic-v-dow", "gone") == []
+
+    def test_delete_docket_removes_the_actions_of_its_deadlines(self, store: Store):
+        # Docket 1 owns "mine"; docket 2 owns "theirs". Actions recorded:
+        # - on "mine", from entries of both dockets: all go with the row;
+        # - on "theirs", from an entry of docket 1: kept (part of how that
+        #   row got its state);
+        # - on "nobody" (no row), from docket 1: goes; from docket 2: kept.
+        store.upsert_deadline(_deadline(key="mine", docket_id=1))
+        store.upsert_deadline(_deadline(key="theirs", docket_id=2))
+        _record(store, key="mine", entry_id=11, docket_id=1)
+        _record(store, key="mine", entry_id=21, docket_id=2)
+        _record(store, key="theirs", entry_id=12, docket_id=1)
+        _record(store, key="nobody", entry_id=13, docket_id=1)
+        _record(store, key="nobody", entry_id=22, docket_id=2)
+        assert store.count_docket_rows(1)["deadline_actions"] == 3
+        deleted = store.delete_docket(1)
+        assert (deleted["deadlines"], deleted["deadline_actions"]) == (1, 3)
+        left = store.conn.execute(
+            "SELECT deadline_key, entry_id FROM deadline_actions ORDER BY entry_id"
+        ).fetchall()
+        assert [tuple(r) for r in left] == [("theirs", 12), ("nobody", 22)]
+
+
+# A database from before deadline_actions, built with raw SQL.
+_OLD_SCHEMA = """
+CREATE TABLE deadlines (
+    case_id TEXT NOT NULL,
+    deadline_key TEXT NOT NULL,
+    title TEXT NOT NULL,
+    due_at_utc TEXT,
+    timezone TEXT NOT NULL,
+    notes TEXT,
+    audit_notes TEXT,
+    status TEXT NOT NULL,
+    significance TEXT,
+    deadline_type TEXT,
+    gcal_event_id TEXT,
+    m365_event_id TEXT,
+    docket_id INTEGER,
+    source_entry_ids TEXT NOT NULL,
+    last_updated TEXT NOT NULL,
+    PRIMARY KEY (case_id, deadline_key)
+);
+CREATE TABLE dockets (
+    docket_id INTEGER PRIMARY KEY,
+    date_modified TEXT,
+    last_synced_at TEXT NOT NULL,
+    court_id TEXT,
+    docket_number TEXT
+);
+CREATE TABLE entries (
+    docket_id INTEGER NOT NULL,
+    entry_id INTEGER NOT NULL,
+    date_modified TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    processed_at TEXT NOT NULL,
+    date_filed TEXT,
+    entry_number INTEGER,
+    PRIMARY KEY (docket_id, entry_id)
+);
+"""
+
+
+def _old_store(path: Path, rows: list[dict[str, Any]], *, decided_by=False) -> None:
+    """A store from before ``deadline_actions``. With ``decided_by``, the
+    schema of the unreleased decider build (a ``deadlines.decided_by``
+    column).
+
+    Dockets: 100 and 101 are one PACER docket in ``mad``; 300 shares the
+    docket number but sits in ``nysd``. Entries (id: docket, day, number):
+    11 (100, 1/1, #11), 12 (100, 1/3, #12), 13 (100, 1/2, #13),
+    21 (100, 1/1, #21), 22 (101, 1/1, None), 31 (100, 1/1, #5),
+    32 (300, 1/1, #6), and one filing listed twice, 41 (101, 1/5, #40) and
+    42 (100, 1/5, #40), plus 43 (300, 1/5, #40) in the other court.
+    """
+    c = sqlite3.connect(path)
+    c.executescript(_OLD_SCHEMA)
+    if decided_by:
+        c.execute("ALTER TABLE deadlines ADD COLUMN decided_by TEXT")
+    for did, court in ((100, "mad"), (101, "mad"), (300, "nysd")):
+        c.execute(
+            "INSERT INTO dockets VALUES (?, NULL, 'x', ?, '1:25-cr-00001')",
+            (did, court),
+        )
+    for eid, did, day, number in [
+        (11, 100, "2026-01-01", 11),
+        (12, 100, "2026-01-03", 12),
+        (13, 100, "2026-01-02", 13),
+        (21, 100, "2026-01-01", 21),
+        (22, 101, "2026-01-01", None),
+        (31, 100, "2026-01-01", 5),
+        (32, 300, "2026-01-01", 6),
+        (41, 101, "2026-01-05", 40),
+        (42, 100, "2026-01-05", 40),
+        (43, 300, "2026-01-05", 40),
+    ]:
+        c.execute(
+            "INSERT INTO entries VALUES (?, ?, 'x', 'fp', 'x', ?, ?)",
+            (did, eid, day, number),
+        )
+    for r in rows:
+        c.execute(
+            "INSERT INTO deadlines (case_id, deadline_key, title, timezone, "
+            "status, audit_notes, docket_id, source_entry_ids, last_updated) "
+            "VALUES ('c', ?, 't', 'America/New_York', 'met', ?, ?, ?, 'x')",
+            (r["key"], r.get("audit"), r.get("docket_id", 100), r["sources"]),
+        )
+    c.commit()
+    c.close()
+
+
+def _baselines(path: Path) -> dict[str, Any]:
+    """deadline_key -> open_entry_ids of its baseline ("frozen" when frozen)."""
+    c = sqlite3.connect(path)
+    try:
+        out: dict[str, Any] = {}
+        for key, raw in c.execute(
+            "SELECT deadline_key, actions_json FROM deadline_actions "
+            "WHERE source='baseline'"
+        ):
+            fields = json.loads(raw)
+            out[key] = "frozen" if fields.get("frozen") else fields["open_entry_ids"]
+        return out
+    finally:
+        c.close()
+
+
+_GOOD_ROWS = [
+    {"key": "single", "sources": "[11]"},
+    # Listed out of filing order: 12 (1/3) is filed after 11 and 13.
+    {"key": "multi", "sources": "[12, 11, 13]"},
+    # 21 (#21) and 22 (no number) share a day: neither is known to be last.
+    {"key": "tie", "sources": "[21, 22]"},
+    # The verify pass changed it: no source re-read may undo that.
+    {
+        "key": "verified",
+        "sources": "[11, 12]",
+        "audit": "[dedupe] merged\n\n[verify-pass] Extended per #14",
+    },
+    # Same docket number and day, but different courts: no order.
+    {"key": "two-courts", "sources": "[31, 32]"},
+    # One source is not in the entries table.
+    {"key": "missing-entry", "sources": "[11, 999]"},
+    {"key": "no-sources", "sources": "[]"},
+    # A text docket_id is copied as it is.
+    {"key": "text-docket", "sources": "[13]", "docket_id": "abc"},
+    # The latest filing is listed under two docket ids of one PACER
+    # docket: both copies are open.
+    {"key": "mirror", "sources": "[11, 42, 41]"},
+    # Same number and day, but another court: two filings, a real tie.
+    {"key": "mirror-other-court", "sources": "[41, 43]"},
+]
+
+_GOOD_EXPECTED = {
+    "single": [11],
+    "multi": [12],
+    "tie": [],
+    "verified": [],
+    "two-courts": [],
+    "missing-entry": [],
+    "no-sources": [],
+    "text-docket": [13],
+    "mirror": [42, 41],
+    "mirror-other-court": [],
+}
+
+
+class TestDeadlineBaselineSeeding:
+    """Opening a store from before ``deadline_actions`` seeds one baseline
+    per deadline row (``Store.seed_deadline_baselines``)."""
+
+    @pytest.mark.parametrize("decided_by", [False, True])
+    def test_old_store_gets_one_baseline_per_row(self, tmp_path, caplog, decided_by):
+        path = tmp_path / "old.sqlite"
+        _old_store(path, _GOOD_ROWS, decided_by=decided_by)
+        with caplog.at_level(logging.INFO, logger="case_calendar.store"):
+            Store(path).close()
+        assert _baselines(path) == _GOOD_EXPECTED
+        assert [r.getMessage() for r in caplog.records] == [
+            "deadline baselines: 10 deadline row(s) had no recorded action; 10 "
+            "given a baseline, 0 frozen (unreadable), 0 already given actions by "
+            "another process, 0 deleted by another process"
+        ]
+        c = sqlite3.connect(path)
+        try:
+            columns = {r[1] for r in c.execute("PRAGMA table_info(deadlines)")}
+            # The decider build's column is dropped; nothing else changes.
+            assert "decided_by" not in columns
+            assert c.execute(
+                "SELECT COUNT(*) FROM deadline_actions WHERE source != 'baseline'"
+            ).fetchone() == (0,)
+            assert c.execute(
+                "SELECT COUNT(*) FROM deadlines WHERE last_updated != 'x'"
+            ).fetchone() == (0,)
+        finally:
+            c.close()
+
+    def test_a_store_from_before_audit_notes_and_m365_columns_migrates(self, tmp_path):
+        path = tmp_path / "older.sqlite"
+        c = sqlite3.connect(path)
+        c.executescript(
+            "CREATE TABLE deadlines (case_id TEXT NOT NULL, deadline_key TEXT "
+            "NOT NULL, title TEXT NOT NULL, due_at_utc TEXT, timezone TEXT NOT "
+            "NULL, notes TEXT, status TEXT NOT NULL, significance TEXT, "
+            "deadline_type TEXT, gcal_event_id TEXT, docket_id INTEGER, "
+            "source_entry_ids TEXT NOT NULL, last_updated TEXT NOT NULL, "
+            "PRIMARY KEY (case_id, deadline_key));"
+            "INSERT INTO deadlines VALUES ('c', 'k', 't', NULL, 'UTC', "
+            "'[verify-pass] old', 'met', NULL, NULL, NULL, 1, '[5]', 'x');"
+        )
+        c.commit()
+        c.close()
+        Store(path).close()
+        # The legacy [verify-pass] paragraph in notes is moved to
+        # audit_notes before the baseline is seeded, so no source is open.
+        assert _baselines(path) == {"k": []}
+
+    def test_reopen_changes_nothing(self, tmp_path):
+        path = tmp_path / "old.sqlite"
+        _old_store(path, _GOOD_ROWS)
+        Store(path).close()
+        c = sqlite3.connect(path)
+        before = c.execute("SELECT * FROM deadline_actions").fetchall()
+        # The sources change after the seeding; the baseline is kept.
+        c.execute("UPDATE deadlines SET source_entry_ids='[11, 12]'")
+        c.commit()
+        c.close()
+        Store(path).close()
+        c = sqlite3.connect(path)
+        after = c.execute("SELECT * FROM deadline_actions").fetchall()
+        c.close()
+        assert after == before
+
+    @pytest.mark.parametrize(
+        "sources",
+        ["{}", '"x"', "x", "[[[", "[true,-1,1e999]", '{"1": 2}', "[" * 100_000],
+    )
+    def test_malformed_sources_give_no_sources_and_other_rows_seed(
+        self, tmp_path, sources
+    ):
+        path = tmp_path / "old.sqlite"
+        _old_store(path, [*_GOOD_ROWS, {"key": "bad", "sources": sources}])
+        Store(path).close()
+        assert _baselines(path) == {**_GOOD_EXPECTED, "bad": []}
+
+    def test_source_list_stored_as_a_blob_gives_no_sources(self, tmp_path):
+        path = tmp_path / "old.sqlite"
+        _old_store(path, [{"key": "blob", "sources": b"[11]"}])
+        Store(path).close()
+        assert _baselines(path) == {"blob": []}
+
+    @pytest.mark.parametrize(
+        ("column", "sql_value"),
+        [
+            # Text SQLite cannot decode as UTF-8 raises on fetch.
+            ("audit_notes", "CAST(X'FFFE' AS TEXT)"),
+            # A title that is not text cannot be replayed.
+            ("title", "X'00'"),
+            ("status", "''"),
+            # A BLOB in a copied field cannot be written as JSON.
+            ("notes", "X'00'"),
+        ],
+    )
+    def test_unreadable_row_gets_a_frozen_baseline_and_a_warning(
+        self, tmp_path, caplog, column, sql_value
+    ):
+        path = tmp_path / "old.sqlite"
+        _old_store(path, [*_GOOD_ROWS, {"key": "bad", "sources": "[11]"}])
+        c = sqlite3.connect(path)
+        c.execute(f"UPDATE deadlines SET {column}={sql_value} WHERE deadline_key='bad'")
+        c.commit()
+        c.close()
+        with caplog.at_level(logging.WARNING, logger="case_calendar.store"):
+            Store(path).close()
+        assert _baselines(path) == {**_GOOD_EXPECTED, "bad": "frozen"}
+        (warning,) = [r.getMessage() for r in caplog.records]
+        assert warning.startswith(
+            "deadline baseline: can't read deadline case=c key='bad' ("
+        )
+        assert warning.endswith(
+            "recording a frozen baseline, so replay leaves the row as it is"
+        )
+
+    def test_a_key_python_cannot_decode_still_gets_a_frozen_baseline(
+        self, tmp_path, caplog
+    ):
+        path = tmp_path / "old.sqlite"
+        _old_store(path, [{"key": "ok", "sources": "[11]"}])
+        c = sqlite3.connect(path)
+        c.execute("UPDATE deadlines SET deadline_key=CAST(X'FFFE' AS TEXT)")
+        c.commit()
+        c.close()
+        with caplog.at_level(logging.WARNING, logger="case_calendar.store"):
+            Store(path).close()
+        (warning,) = [r.getMessage() for r in caplog.records]
+        assert warning.startswith("deadline baseline: can't read deadline rowid=1 (")
+        c = sqlite3.connect(path)
+        try:
+            assert c.execute(
+                "SELECT actions_json FROM deadline_actions WHERE "
+                "deadline_key = (SELECT deadline_key FROM deadlines)"
+            ).fetchone() == ('{"frozen": true}',)
+        finally:
+            c.close()
+
+    def test_row_written_later_without_actions_is_seeded_on_next_open(self, tmp_path):
+        path = tmp_path / "old.sqlite"
+        _old_store(path, _GOOD_ROWS)
+        Store(path).close()
+        c = sqlite3.connect(path)
+        c.execute(
+            "INSERT INTO deadlines (case_id, deadline_key, title, timezone, status, "
+            "source_entry_ids, last_updated) "
+            "VALUES ('c', 'late', 't', 'UTC', 'pending', '[13]', 'x')"
+        )
+        c.commit()
+        c.close()
+        Store(path).close()
+        assert _baselines(path) == {**_GOOD_EXPECTED, "late": [13]}
+
+    def test_fresh_store_has_no_rows_to_seed(self, tmp_path, caplog):
+        with caplog.at_level(logging.INFO, logger="case_calendar.store"):
+            Store(tmp_path / "new.sqlite").close()
+        assert caplog.records == []
+
+    def test_row_given_actions_or_deleted_meanwhile_is_counted_not_overwritten(
+        self, tmp_path, caplog, monkeypatch
+    ):
+        # Simulate another process: between the rowid read and the per-row
+        # reads, one row is given an action and one is deleted.
+        path = tmp_path / "old.sqlite"
+        _old_store(path, _GOOD_ROWS[:3])
+        real = Store.seed_deadline_baselines
+
+        def racing(s: Store) -> int:
+            conn = s.conn
+            done = False
+
+            class Fetched:
+                def __init__(self, rows):
+                    self.rows = rows
+
+                def fetchall(self):
+                    return self.rows
+
+            class Conn:
+                """Passes every call through, and after the rowid read
+                changes two rows the way another process would."""
+
+                def execute(self, sql, *args):
+                    nonlocal done
+                    cur = conn.execute(sql, *args)
+                    if sql.startswith("SELECT d.rowid") and not done:
+                        done = True
+                        rows = cur.fetchall()
+                        conn.execute(
+                            "INSERT INTO deadline_actions (case_id, deadline_key, "
+                            "source, entry_id, actions_json, recorded_at, "
+                            "updated_at) VALUES ('c', 'single', 'entry', 9, '[]', "
+                            "'x', 'x')"
+                        )
+                        conn.execute("DELETE FROM deadlines WHERE deadline_key='tie'")
+                        return Fetched(rows)
+                    return cur
+
+            setattr(s, "conn", Conn())
+            try:
+                return real(s)
+            finally:
+                setattr(s, "conn", conn)
+
+        monkeypatch.setattr(Store, "seed_deadline_baselines", racing)
+        with caplog.at_level(logging.INFO, logger="case_calendar.store"):
+            Store(path).close()
+        assert _baselines(path) == {"multi": [12]}
+        assert [r.getMessage() for r in caplog.records] == [
+            "deadline baselines: 3 deadline row(s) had no recorded action; 1 given "
+            "a baseline, 0 frozen (unreadable), 1 already given actions by another "
+            "process, 1 deleted by another process"
+        ]
+
+    def test_failed_open_rolls_back_closes_and_retries(self, tmp_path, monkeypatch):
+        path = tmp_path / "old.sqlite"
+        _old_store(path, _GOOD_ROWS)
+        opened: list[sqlite3.Connection] = []
+        real = Store.seed_deadline_baselines
+
+        def failing(s: Store) -> int:
+            opened.append(s.conn)
+            real(s)
+            raise RuntimeError("disk went away")
+
+        monkeypatch.setattr(Store, "seed_deadline_baselines", failing)
+        with pytest.raises(RuntimeError, match="disk went away"):
+            Store(path)
+        # The connection was closed ...
+        with pytest.raises(sqlite3.ProgrammingError):
+            opened[0].execute("SELECT 1")
+        # ... and the half-done seeding rolled back: no baseline (the schema
+        # script commits the empty table before the migration starts).
+        assert _baselines(path) == {}
+        monkeypatch.setattr(Store, "seed_deadline_baselines", real)
+        Store(path).close()
+        assert _baselines(path) == _GOOD_EXPECTED
+
+    def test_a_file_that_is_not_a_database_raises_and_closes(self, tmp_path):
+        path = tmp_path / "notdb.sqlite"
+        path.write_bytes(b"this is not a database" * 100)
+        with pytest.raises(sqlite3.DatabaseError):
+            Store(path)

@@ -34,10 +34,13 @@ from pathlib import Path
 from typing import Any, Iterable, Iterator, Optional
 from zoneinfo import ZoneInfo
 
-from .deadline_decider import (
+from .deadline_replay import (
+    Baseline,
     EntryFilingOrder,
-    backfill_decided_by,
-    normalize_decider,
+    RecordedActions,
+    decode_entry_ids,
+    open_entry_ids,
+    readable_baseline,
 )
 
 log = logging.getLogger(__name__)
@@ -170,9 +173,36 @@ CREATE TABLE IF NOT EXISTS deadlines (
     docket_id INTEGER,            -- docket whose entry most recently updated this row
     source_entry_ids TEXT NOT NULL, -- JSON list of entry IDs
     last_updated TEXT NOT NULL,
-    decided_by TEXT,              -- what last set the date or status: entry:<id> | verify:<YYYY-MM-DD> | unknown (see deadline_decider)
     PRIMARY KEY (case_id, deadline_key)
 );
+
+-- Every deadline action that reached a deadline, with the entry that
+-- produced it, so the row can be rebuilt by replaying its actions in filing
+-- order (see deadline_replay). One row per (entry, deadline key); a re-read
+-- of the entry replaces its actions in place, keeping its arrival slot.
+CREATE TABLE IF NOT EXISTS deadline_actions (
+    action_id INTEGER PRIMARY KEY AUTOINCREMENT, -- arrival order; kept when an entry is re-read
+    case_id TEXT NOT NULL,
+    deadline_key TEXT NOT NULL,
+    source TEXT NOT NULL,         -- entry | verify | baseline
+    entry_id INTEGER,             -- entry rows only
+    entry_docket_id INTEGER,      -- entry rows only
+    actions_json TEXT NOT NULL,   -- entry/verify: JSON list of actions in the order emitted; baseline: JSON object of row fields
+    court_tz TEXT,                -- IANA zone of the court the action came from; read only when it creates the row
+    date_filed TEXT,              -- filing position as delivered (entries/dockets values win when known)
+    entry_number INTEGER,
+    docket_number TEXT,
+    court_id TEXT,
+    verify_day TEXT,              -- verify rows: court-local day of the run (audit trail only)
+    recorded_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_deadline_actions_key
+    ON deadline_actions (case_id, deadline_key);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_deadline_actions_entry
+    ON deadline_actions (case_id, deadline_key, entry_id) WHERE source = 'entry';
+CREATE UNIQUE INDEX IF NOT EXISTS idx_deadline_actions_baseline
+    ON deadline_actions (case_id, deadline_key) WHERE source = 'baseline';
 
 CREATE TABLE IF NOT EXISTS case_summaries (
     -- Keyed by logical PACER docket, NOT by CourtListener docket_id.
@@ -207,6 +237,29 @@ CREATE TABLE IF NOT EXISTS webhook_events (
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+# The recorded actions delete_docket removes with a docket: every action on
+# a deadline the docket owns, and actions from the docket's entries on keys
+# that have no deadline row. Actions from its entries on another docket's
+# deadline stay: they are part of how that row got its state.
+_ACTIONS_OF_DOCKET_ROWS = (
+    "(case_id, deadline_key) IN "
+    "(SELECT case_id, deadline_key FROM deadlines WHERE docket_id=?)"
+)
+_ROWLESS_ACTIONS_OF_DOCKET = (
+    "source = 'entry' AND entry_docket_id=? AND NOT EXISTS ("
+    "SELECT 1 FROM deadlines d WHERE d.case_id = deadline_actions.case_id "
+    "AND d.deadline_key = deadline_actions.deadline_key)"
+)
+
+# Deadline rows with no recorded action (deadline_actions) — the rows a
+# baseline is seeded for.
+_ROWS_WITHOUT_ACTIONS = (
+    "SELECT d.rowid FROM deadlines d WHERE NOT EXISTS ("
+    "SELECT 1 FROM deadline_actions a "
+    "WHERE a.case_id = d.case_id AND a.deadline_key = d.deadline_key)"
+)
 
 
 def _decode_source_entry_ids(value: Optional[str]) -> list[int]:
@@ -313,7 +366,7 @@ class Store:
         except BaseException:
             # A failed open — a file that isn't a database (the PRAGMAs
             # fail), or an error while migrating (for example the one-time
-            # decided_by backfill's UPDATE) — must not leave the connection
+            # deadline baseline seeding) — must not leave the connection
             # open: roll back the half-done migration so the next open
             # retries it, always close the connection, and let the error
             # reach the caller unchanged.
@@ -363,11 +416,6 @@ class Store:
             ("deadlines", "m365_event_id", "TEXT"),
             ("hearings", "audit_notes", "TEXT"),
             ("deadlines", "audit_notes", "TEXT"),
-            # What last set the row's date or status (deadline_decider).
-            # Rows written before the column existed get their value from
-            # the one-time backfill at the end of _migrate, so no row stays
-            # NULL.
-            ("deadlines", "decided_by", "TEXT"),
             ("case_summaries", "stale", "INTEGER NOT NULL DEFAULT 0"),
             ("case_summaries", "stale_since", "TEXT"),
             # Which version of the summary-relevance rules this docket's
@@ -388,12 +436,25 @@ class Store:
                 self.conn.execute(f"ALTER TABLE entries DROP COLUMN {col}")
             except sqlite3.OperationalError:
                 pass  # column doesn't exist (fresh DB)
+        # deadlines.decided_by existed only in unreleased builds of the
+        # filing-order fix, which recorded one "decider" per row; the
+        # recorded actions in deadline_actions replaced it. Dropped the same
+        # way, so a store opened by such a build matches every other.
+        try:
+            self.conn.execute("ALTER TABLE deadlines DROP COLUMN decided_by")
+        except sqlite3.OperationalError:
+            pass  # column doesn't exist
         # Index lives in _migrate (not SCHEMA) because it depends on a column
         # added by ALTER TABLE above; running it from SCHEMA on an old DB
         # would reference entry_number before the migration creates it.
         self.conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_entries_docket_entry_number "
             "ON entries (docket_id, entry_number)"
+        )
+        # get_entry_filing_order looks entries up by entry_id alone, which
+        # the (docket_id, entry_id) primary key can't serve.
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_entries_entry_id ON entries (entry_id)"
         )
         # Move existing [verify-pass] / [dedupe] paragraphs from notes to
         # audit_notes. The verify pass was previously writing audit trail
@@ -414,14 +475,12 @@ class Store:
         # logical PACER docket. Non-destructive — the old table is renamed
         # to case_summaries_pre_group_migration as a rollback escape hatch.
         self._migrate_case_summaries_to_group_key()
-        # Give every deadline row without a decided_by value (rows from
-        # before the column existed) its one-time value. Only NULL rows are
-        # touched and none remain after, so this is a single SELECT on
-        # every later open.
-        if self.conn.execute(
-            "SELECT 1 FROM deadlines WHERE decided_by IS NULL LIMIT 1"
-        ).fetchone():
-            backfill_decided_by(self)
+        # Give every deadline row that has no recorded actions (rows from
+        # before deadline_actions existed) a baseline: its current fields,
+        # which replay then starts from. Rows that have actions are skipped,
+        # so on every later open this is a single query.
+        if self.conn.execute(_ROWS_WITHOUT_ACTIONS + " LIMIT 1").fetchone():
+            self.seed_deadline_baselines()
 
     def _migrate_audit_segments(self) -> None:
         """Split existing [verify-pass] / [dedupe] paragraphs out of `notes`
@@ -1638,17 +1697,14 @@ class Store:
     def upsert_deadline(self, d: dict[str, Any]) -> None:
         """Insert or update one deadline row.
 
-        ``decided_by`` (see ``deadline_decider``) is stored in its normal
-        form — a value that does not parse is stored as ``unknown``. When
-        ``d`` has no ``decided_by`` (or None), an existing row keeps its
-        stored value and a new row gets ``unknown``.
+        Sync writes deadlines through the replay of their recorded actions
+        (``CaseSyncer._materialise_deadline``). Any other caller that changes
+        a row's date, status or text must call :meth:`rebaseline_deadline`
+        afterwards, or the next replay rebuilds the row without the change.
         """
         # Mirror of upsert_hearing: read the prior row so a posture change
         # (new deadline / status change / reschedule) flags the summary
         # stale while a metadata-only re-save does not.
-        decided_by = d.get("decided_by")
-        if decided_by is not None:
-            decided_by = normalize_decider(decided_by)
         prior = self.conn.execute(
             "SELECT status, due_at_utc, docket_id FROM deadlines "
             "WHERE case_id=? AND deadline_key=?",
@@ -1659,8 +1715,8 @@ class Store:
             INSERT INTO deadlines
             (case_id, deadline_key, title, due_at_utc, timezone, notes, audit_notes,
              status, significance, deadline_type, gcal_event_id,
-             docket_id, source_entry_ids, last_updated, decided_by)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 'unknown'))
+             docket_id, source_entry_ids, last_updated)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(case_id, deadline_key) DO UPDATE SET
               title=excluded.title,
               due_at_utc=excluded.due_at_utc,
@@ -1673,8 +1729,7 @@ class Store:
               gcal_event_id=COALESCE(excluded.gcal_event_id, deadlines.gcal_event_id),
               docket_id=COALESCE(excluded.docket_id, deadlines.docket_id),
               source_entry_ids=excluded.source_entry_ids,
-              last_updated=excluded.last_updated,
-              decided_by=COALESCE(?, deadlines.decided_by)
+              last_updated=excluded.last_updated
             """,
             (
                 d["case_id"],
@@ -1691,10 +1746,6 @@ class Store:
                 d.get("docket_id"),
                 json.dumps(d.get("source_entry_ids", [])),
                 _now(),
-                # Passed twice: once for a new row (unknown when None), once
-                # for the conflict update (None keeps the stored value).
-                decided_by,
-                decided_by,
             ),
         )
         if (
@@ -1727,6 +1778,317 @@ class Store:
         d = dict(row)
         d["source_entry_ids"] = _decode_source_entry_ids(d.get("source_entry_ids"))
         return d
+
+    # --- recorded deadline actions (see deadline_replay) ---
+
+    def record_entry_deadline_actions(
+        self,
+        case_id: str,
+        deadline_key: str,
+        *,
+        entry_id: int,
+        docket_id: int,
+        actions: list[dict[str, Any]],
+        court_tz: str,
+        date_filed: Any = None,
+        entry_number: Any = None,
+        docket_number: Optional[str] = None,
+        court_id: Optional[str] = None,
+    ) -> None:
+        """Record one entry's actions on one deadline key, in emitted order.
+
+        A re-read of the same entry replaces its stored actions for the key
+        in place, so the row keeps its arrival slot (``action_id``). The
+        filing position (``date_filed`` / ``entry_number`` as delivered, the
+        docket's number and court) is stored for when the ``entries`` or
+        ``dockets`` row is missing; a missing value keeps the stored one.
+        Joins the caller's transaction (no commit).
+        """
+        now = _now()
+        self.conn.execute(
+            """
+            INSERT INTO deadline_actions
+              (case_id, deadline_key, source, entry_id, entry_docket_id,
+               actions_json, court_tz, date_filed, entry_number,
+               docket_number, court_id, recorded_at, updated_at)
+            VALUES (?, ?, 'entry', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (case_id, deadline_key, entry_id) WHERE source = 'entry'
+            DO UPDATE SET
+              entry_docket_id=excluded.entry_docket_id,
+              actions_json=excluded.actions_json,
+              court_tz=excluded.court_tz,
+              date_filed=COALESCE(excluded.date_filed, deadline_actions.date_filed),
+              entry_number=COALESCE(
+                  excluded.entry_number, deadline_actions.entry_number
+              ),
+              docket_number=COALESCE(
+                  excluded.docket_number, deadline_actions.docket_number
+              ),
+              court_id=COALESCE(excluded.court_id, deadline_actions.court_id),
+              updated_at=excluded.updated_at
+            """,
+            (
+                case_id,
+                deadline_key,
+                entry_id,
+                docket_id,
+                json.dumps(actions),
+                court_tz,
+                date_filed,
+                entry_number,
+                docket_number,
+                court_id,
+                now,
+                now,
+            ),
+        )
+
+    def record_verify_deadline_action(
+        self,
+        case_id: str,
+        deadline_key: str,
+        action: dict[str, Any],
+        *,
+        court_tz: str,
+        verify_day: str,
+    ) -> None:
+        """Record one verify-pass action on a deadline (a new arrival slot,
+        so replay places it after everything recorded before it).
+        ``verify_day`` is the court-local day of the run, kept for the audit
+        trail only. Joins the caller's transaction (no commit)."""
+        now = _now()
+        self.conn.execute(
+            "INSERT INTO deadline_actions (case_id, deadline_key, source, "
+            "actions_json, court_tz, verify_day, recorded_at, updated_at) "
+            "VALUES (?, ?, 'verify', ?, ?, ?, ?, ?)",
+            (
+                case_id,
+                deadline_key,
+                json.dumps([action]),
+                court_tz,
+                verify_day,
+                now,
+                now,
+            ),
+        )
+
+    def has_deadline_actions(self, case_id: str, deadline_key: str) -> bool:
+        return (
+            self.conn.execute(
+                "SELECT 1 FROM deadline_actions WHERE case_id=? AND deadline_key=? "
+                "LIMIT 1",
+                (case_id, deadline_key),
+            ).fetchone()
+            is not None
+        )
+
+    def get_deadline_actions(
+        self, case_id: str, deadline_key: str
+    ) -> list[RecordedActions]:
+        """Every recorded action on one deadline key, in arrival order.
+
+        An entry row's filing position is read live — ``entries`` for the
+        filing date and number, ``dockets`` for the docket number and court
+        — and each field falls back to the value stored when it was
+        recorded (``process_entry`` stores the entry only after its actions,
+        and a webhook stub fills its number in later). ``actions`` is the
+        decoded JSON, or None when it does not decode.
+        """
+        rows = self.conn.execute(
+            """
+            SELECT a.action_id, a.source, a.entry_id, a.entry_docket_id,
+                   a.actions_json, a.court_tz,
+                   COALESCE(e.date_filed, a.date_filed) AS date_filed,
+                   COALESCE(e.entry_number, a.entry_number) AS entry_number,
+                   COALESCE(d.docket_number, a.docket_number) AS docket_number,
+                   COALESCE(d.court_id, a.court_id) AS court_id
+            FROM deadline_actions a
+            LEFT JOIN entries e
+              ON e.docket_id = a.entry_docket_id AND e.entry_id = a.entry_id
+            LEFT JOIN dockets d ON d.docket_id = a.entry_docket_id
+            WHERE a.case_id=? AND a.deadline_key=?
+            ORDER BY a.action_id
+            """,
+            (case_id, deadline_key),
+        ).fetchall()
+        out: list[RecordedActions] = []
+        for r in rows:
+            try:
+                actions = json.loads(r["actions_json"])
+            except (TypeError, ValueError, RecursionError):
+                actions = None
+            position: Optional[EntryFilingOrder] = None
+            if r["source"] == "entry" and r["entry_docket_id"] is not None:
+                position = EntryFilingOrder(
+                    docket_id=r["entry_docket_id"],
+                    entry_number=r["entry_number"],
+                    date_filed=r["date_filed"],
+                    docket_number=r["docket_number"],
+                    court_id=r["court_id"],
+                )
+            out.append(
+                RecordedActions(
+                    action_id=r["action_id"],
+                    source=r["source"],
+                    entry_id=r["entry_id"],
+                    entry_docket_id=r["entry_docket_id"],
+                    position=position,
+                    actions=actions,
+                    court_tz=r["court_tz"],
+                )
+            )
+        return out
+
+    def delete_deadline_actions(self, case_id: str, deadline_key: str) -> int:
+        """Delete every recorded action on one deadline key (no commit)."""
+        return self.conn.execute(
+            "DELETE FROM deadline_actions WHERE case_id=? AND deadline_key=?",
+            (case_id, deadline_key),
+        ).rowcount
+
+    def _baseline_for_row(self, rowid: int) -> Baseline:
+        """The baseline for one existing deadline row.
+
+        Raises whatever reading the row raises (see
+        :meth:`seed_deadline_baselines`); a row whose title, status or
+        timezone is not text raises ``ValueError``.
+        """
+        row = self.conn.execute(
+            "SELECT * FROM deadlines WHERE rowid=?", (rowid,)
+        ).fetchone()
+        sources = decode_entry_ids(row["source_entry_ids"])
+        baseline = Baseline(
+            title=row["title"],
+            due_at_utc=row["due_at_utc"],
+            status=row["status"],
+            notes=row["notes"],
+            significance=row["significance"],
+            deadline_type=row["deadline_type"],
+            timezone=row["timezone"],
+            docket_id=row["docket_id"],
+            source_entry_ids=sources,
+            open_entry_ids=open_entry_ids(
+                row["audit_notes"], sources, self.get_entry_filing_order(sources)
+            ),
+            frozen=False,
+        )
+        if not readable_baseline(baseline):
+            raise ValueError("title, status or timezone is not text")
+        return baseline
+
+    def _insert_baseline(self, rowid: int, fields_json: str) -> bool:
+        """Insert a baseline for a deadline row, copying its case and key in
+        SQL (so a key Python cannot decode is still copied). Only when the
+        key has no recorded action yet; returns True when inserted."""
+        now = _now()
+        cur = self.conn.execute(
+            """
+            INSERT OR IGNORE INTO deadline_actions
+              (case_id, deadline_key, source, actions_json, court_tz,
+               recorded_at, updated_at)
+            SELECT d.case_id, d.deadline_key, 'baseline', ?, d.timezone, ?, ?
+            FROM deadlines d
+            WHERE d.rowid = ? AND NOT EXISTS (
+                SELECT 1 FROM deadline_actions a
+                WHERE a.case_id = d.case_id AND a.deadline_key = d.deadline_key
+            )
+            """,
+            (fields_json, now, now, rowid),
+        )
+        return cur.rowcount == 1
+
+    def _seed_baseline(self, rowid: int) -> str:
+        """Seed one row's baseline; returns what happened: ``"seeded"``,
+        ``"frozen"``, ``"skipped"`` (it has actions already) or ``"gone"``."""
+        label = f"rowid={rowid}"
+        frozen = False
+        try:
+            head = self.conn.execute(
+                "SELECT case_id, deadline_key FROM deadlines WHERE rowid=?",
+                (rowid,),
+            ).fetchone()
+            if head is None:
+                # Deleted by another process since the rowid read.
+                return "gone"
+            label = f"case={head['case_id']} key={head['deadline_key']!r}"
+            fields_json = json.dumps(self._baseline_for_row(rowid))
+        # Deliberately broad, as in the filing backfill of the same shape: one
+        # row's bad data must never stop the store from opening, and SQLite
+        # itself raises OperationalError for text it cannot decode, so read
+        # failures cannot be told apart by class. The INSERT below sits
+        # outside this catch, so a real database failure still aborts.
+        except Exception as exc:  # noqa: BLE001 — see the comment above
+            log.warning(
+                "deadline baseline: can't read deadline %s (%s: %s); recording a "
+                "frozen baseline, so replay leaves the row as it is",
+                label,
+                type(exc).__name__,
+                str(exc)[:200],
+            )
+            frozen = True
+            fields_json = json.dumps({"frozen": True})
+        if not self._insert_baseline(rowid, fields_json):
+            return "skipped"
+        return "frozen" if frozen else "seeded"
+
+    def seed_deadline_baselines(self) -> int:
+        """Give every deadline row with no recorded action a baseline.
+
+        Runs from :meth:`_migrate` whenever such a row exists: once for
+        every row of a store from before ``deadline_actions``, and again for
+        a row written later outside the replay. Each row's baseline holds
+        its current fields, its sources, and its open entries (see
+        ``deadline_replay.open_entry_ids``).
+
+        The rowids are read first (an integer SQLite can always return) and
+        each row is read inside its own try. A row that cannot be read (text
+        SQLite cannot decode, a title that is not text, ...) gets a frozen
+        baseline and a WARNING: replay then leaves that row alone, and it is
+        never retried. A failure outside the per-row read — the INSERT, or
+        the commit in ``Store._open`` — aborts the migration, which is
+        rolled back and retried on the next open. The INSERT re-checks that
+        the key has no action, so a row another process seeded or recorded
+        meanwhile is left alone. Writes no deadline row and flags no summary
+        stale. Returns the number of rows given a readable baseline.
+        """
+        rowids = [r[0] for r in self.conn.execute(_ROWS_WITHOUT_ACTIONS).fetchall()]
+        outcomes = {"seeded": 0, "frozen": 0, "skipped": 0, "gone": 0}
+        for rowid in rowids:
+            outcomes[self._seed_baseline(rowid)] += 1
+        log.info(
+            "deadline baselines: %d deadline row(s) had no recorded action; %d "
+            "given a baseline, %d frozen (unreadable), %d already given actions "
+            "by another process, %d deleted by another process",
+            len(rowids),
+            outcomes["seeded"],
+            outcomes["frozen"],
+            outcomes["skipped"],
+            outcomes["gone"],
+        )
+        return outcomes["seeded"]
+
+    def ensure_deadline_baseline(self, case_id: str, deadline_key: str) -> None:
+        """Seed a baseline for an existing row that has no recorded action
+        (one written outside the replay since the store was opened). No-op
+        when the row is missing or already has actions. No commit."""
+        row = self.conn.execute(
+            "SELECT rowid FROM deadlines WHERE case_id=? AND deadline_key=?",
+            (case_id, deadline_key),
+        ).fetchone()
+        if row is not None and not self.has_deadline_actions(case_id, deadline_key):
+            self._seed_baseline(row[0])
+
+    def rebaseline_deadline(self, case_id: str, deadline_key: str) -> None:
+        """Replace a deadline's recorded actions with one baseline of its
+        current row (no commit).
+
+        Every direct write to a deadline's date, status or text outside the
+        replay — the drift heal, the title heal — must call this, or the
+        next replay rebuilds the row from its old actions and undoes the
+        write. A missing row just loses its actions.
+        """
+        self.delete_deadline_actions(case_id, deadline_key)
+        self.ensure_deadline_baseline(case_id, deadline_key)
 
     # --- case summaries ---
 
@@ -1964,6 +2326,13 @@ class Store:
                 (docket_id,),
             ).fetchone()
             counts[table] = int(row["n"])
+        counts["deadline_actions"] = int(
+            self.conn.execute(
+                "SELECT COUNT(*) AS n FROM deadline_actions "
+                f"WHERE ({_ACTIONS_OF_DOCKET_ROWS}) OR ({_ROWLESS_ACTIONS_OF_DOCKET})",
+                (docket_id, docket_id),
+            ).fetchone()["n"]
+        )
         # case_summaries: count rows tied to the group, but only if this CourtListener
         # docket_id is the last one in the group (i.e., would be orphaned by
         # the prune). Otherwise the summary stays alongside its surviving
@@ -2012,6 +2381,9 @@ class Store:
                 "DELETE FROM deadlines WHERE case_id=? AND deadline_key=?",
                 (case_id, deadline_key),
             )
+            # Its recorded actions go too, or the next action on the key
+            # would replay them and bring the row back.
+            self.delete_deadline_actions(case_id, deadline_key)
             return cur.rowcount
 
     def delete_docket(self, docket_id: int) -> dict[str, int]:
@@ -2028,12 +2400,25 @@ class Store:
         # Capture group metadata BEFORE the dockets row goes away.
         meta = self.get_docket_meta(docket_id)
         with self.tx():
+            # Recorded actions of the deadlines about to go, before the
+            # deadlines themselves (they are found through them).
+            actions = self.conn.execute(
+                f"DELETE FROM deadline_actions WHERE {_ACTIONS_OF_DOCKET_ROWS}",
+                (docket_id,),
+            ).rowcount
             for table in self._DOCKET_TABLES:
                 cur = self.conn.execute(
                     f"DELETE FROM {table} WHERE docket_id=?",
                     (docket_id,),
                 )
                 counts[table] = cur.rowcount
+            # And actions from this docket's entries on keys that have no
+            # row (a filing recorded before the order that sets it).
+            actions += self.conn.execute(
+                f"DELETE FROM deadline_actions WHERE {_ROWLESS_ACTIONS_OF_DOCKET}",
+                (docket_id,),
+            ).rowcount
+            counts["deadline_actions"] = actions
             cs_count = 0
             if meta and meta.get("docket_number") and meta.get("court_id"):
                 # After the dockets DELETE above: if no sibling docket_id

@@ -218,6 +218,16 @@ Filing deadlines work the same way, in a parallel `deadlines` table with
 a separate `deadline_key`. Renderers don't care which is which — both are
 mapped into the same shape before the ICS / gcal layer ever sees them.
 
+A deadline is also rebuilt in the court's filing order. Every deadline
+action is stored with the docket entry that produced it, and each time an
+action arrives the deadline's date, status and text are worked out again
+from all of its stored actions, sorted by filing date and then entry
+number. So an older order that sync reads late (a PDF that appeared, a
+clerk's edit) lands back in its place and cannot undo a later extension,
+filing, or cancellation. Entries that can't be ordered against each other
+(filed the same day on different PACER dockets, or missing an entry number
+or filing date) keep the order sync read them in.
+
 ## Three-tier short-circuit
 
 Quiet days cost almost nothing because the syncer short-circuits at three
@@ -331,6 +341,10 @@ The SQLite store has seven operational tables:
   for audit trails.
 - **`deadlines`** — parallel structure to hearings, with statuses
   `pending` / `met` / `passed` / `cancelled`.
+- **`deadline_actions`** — every deadline action with the entry that
+  produced it (or the verify pass), which the `deadlines` row is rebuilt
+  from in filing order. A deadline that existed before this table starts
+  from one stored copy of its fields.
 - **`case_summaries`** — per-docket prose summary plus a `stale` flag the
   syncer flips whenever a new primary document or disposition lands — or
   whenever a hearing or deadline changes posture (marked held / cancelled /

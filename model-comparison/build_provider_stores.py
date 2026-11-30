@@ -6,10 +6,11 @@ by default one per provider at its out-of-the-box models, plus extra columns tha
 vary the extraction model WITHIN a provider (the open question this run answers).
 A/B/C the columns on your real cases, eyeball each one's rendered calendars +
 summaries, then push the best store to prod. Each column re-derives the
-LLM-produced tables (hearings, deadlines, case summaries) from scratch against an
-identical copy of the warm store. The CourtListener-fetched facts — the
-``entries`` rows, their cached ``recap_documents`` (with ``plain_text``), and
-docket / court metadata — are SHARED and left untouched.
+LLM-produced tables (hearings, deadlines and their recorded actions, case
+summaries) from scratch against an identical copy of the warm store. The
+CourtListener-fetched facts — the ``entries`` rows, their cached
+``recap_documents`` (with ``plain_text``), and docket / court metadata — are
+SHARED and left untouched.
 
 Constraints honored:
 
@@ -71,8 +72,8 @@ the blind ground-truth scoring peekable).
 
 For each column C (folder ``<provider>/<extraction-model>``):
   1. Copy the warm source store -> data/provider-stores/<C>/case-calendar.sqlite
-  2. Clear the LLM-derived tables (hearings / deadlines / case_summaries) for the
-     cases in scope. The entries table is NOT touched.
+  2. Clear the LLM-derived tables (hearings / deadlines / deadline_actions /
+     case_summaries) for the cases in scope. The entries table is NOT touched.
   3. Pin the column's provider + extraction model and replay the REAL pipeline
      against the cached entries: ``CaseSyncer._handle_entry`` per body-bearing
      entry, then the end-of-sync verify / dedupe sweeps, then
@@ -152,7 +153,10 @@ SUMMARY_MODELS = dict(llm._DEFAULT_SUMMARY_MODELS)
 ALL_PROVIDERS = ["anthropic", "openai", "gemini"]
 SELECTABLE_PROVIDERS = [*ALL_PROVIDERS, "ollama"]
 OUT_DIR = Path("data/provider-stores")
-DERIVED_TABLES = ("hearings", "deadlines", "case_summaries")
+# deadline_actions holds the recorded actions deadlines are replayed from
+# (case_calendar.deadline_replay); clearing deadlines without it would let a
+# rebuild replay the old build's actions.
+DERIVED_TABLES = ("hearings", "deadlines", "deadline_actions", "case_summaries")
 
 
 @dataclass(frozen=True)
