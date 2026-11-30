@@ -603,6 +603,46 @@ def _deadline_local_to_utc(
     return _local_to_utc(date_str, time_str or DEADLINE_DEFAULT_LOCAL_TIME, tz)
 
 
+def _local_day(due_at_utc: Optional[str], tz: str) -> Optional[str]:
+    """The court-local calendar day (``YYYY-MM-DD``) of a stored UTC due
+    timestamp, or None for a date-less (conditional) deadline."""
+    if not due_at_utc:
+        return None
+    return (
+        datetime.fromisoformat(due_at_utc).astimezone(ZoneInfo(tz)).date().isoformat()
+    )
+
+
+def _status_after_readd(
+    existing: dict[str, Any],
+    new_due_at_utc: Optional[str],
+    entry_id: Any,
+) -> str:
+    """Status a deadline row takes when an ADD / RESCHEDULE action lands on
+    an existing row.
+
+    An action that restates the same due day must not undo what the docket
+    already settled: a met row stays met, a passed row stays passed, and a
+    cancelled row stays cancelled when the same entry is re-read. A genuine
+    move to another day (or a new entry reviving a cancelled row) goes back
+    to ``pending``. Days are compared in the row's stored timezone, the
+    same one the new date is converted with.
+    """
+    status = existing.get("status") or "pending"
+    old_due = existing.get("due_at_utc")
+    if status == "passed":
+        return "passed" if new_due_at_utc == old_due else "pending"
+    if status not in ("met", "cancelled"):
+        return "pending"
+    tz = existing.get("timezone") or "UTC"
+    same_day = _local_day(old_due, tz) == _local_day(new_due_at_utc, tz)
+    if not same_day:
+        return "pending"
+    if status == "cancelled" and entry_id not in existing.get("source_entry_ids", []):
+        return "pending"
+    return status
+
+
 def _append_audit_line(
     existing_audit: Optional[str],
     source: str,
@@ -3982,6 +4022,19 @@ class CaseSyncer:
         significance = action.get("significance") or (
             existing.get("significance") if existing else None
         )
+        # A re-read of the entry that created a row, or a restating order
+        # from a new entry, must not flip a settled row back to pending.
+        status = "pending"
+        if existing is not None:
+            status = _status_after_readd(existing, due_at_utc, eid)
+            if status != "pending":
+                log.info(
+                    "keeping deadline status %r on re-add: case=%s key=%r entry=%s",
+                    status,
+                    case.case_id,
+                    key,
+                    eid,
+                )
         merged: dict[str, Any] = {
             "case_id": case.case_id,
             "deadline_key": key,
@@ -3991,7 +4044,7 @@ class CaseSyncer:
             "timezone": sticky_tz,
             "notes": action.get("notes")
             or (existing.get("notes") if existing else None),
-            "status": "pending",
+            "status": status,
             "significance": significance,
             "deadline_type": action.get("deadline_type")
             or (existing.get("deadline_type") if existing else None),
