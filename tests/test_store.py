@@ -1249,12 +1249,24 @@ class TestDeadlineFiledEntryIds:
         d = must(store.get_deadline("anthropic-v-dow", "govt-response-mtd"))
         assert d["filed_entry_ids"] == []
 
-    def test_copied_pre_column_row_keeps_null(self, store: Store):
-        # The drift-heal rename deletes a row and re-inserts a copy; a copy
-        # of a pre-column row carries None and must stay NULL.
+    def test_insert_never_writes_null(self, store: Store):
+        # NULL is no longer a state after the one-time backfill; an insert
+        # that passes None (a copied row) still writes [].
         store.upsert_deadline(_deadline(filed_entry_ids=None))
         d = must(store.get_deadline("anthropic-v-dow", "govt-response-mtd"))
-        assert d["filed_entry_ids"] is None
+        assert d["filed_entry_ids"] == []
+
+    def test_cancelling_clears_the_recorded_filing(self, store: Store):
+        due = "2026-05-24T21:00:00+00:00"
+        store.upsert_deadline(
+            _deadline(status="met", filed_entry_ids=[7], filed_for_due_at_utc=due)
+        )
+        row = must(store.get_deadline("anthropic-v-dow", "govt-response-mtd"))
+        # CANCEL_DEADLINE copies the stored row, list and date included.
+        store.upsert_deadline(dict(row, status="cancelled"))
+        d = must(store.get_deadline("anthropic-v-dow", "govt-response-mtd"))
+        assert d["filed_entry_ids"] == []
+        assert d["filed_for_due_at_utc"] is None
 
     def test_upsert_without_the_field_keeps_the_stored_value(self, store: Store):
         # A drift-heal rename, a title heal, or a reschedule that builds its
@@ -1269,23 +1281,46 @@ class TestDeadlineFiledEntryIds:
         assert d["title"] == "Govt response to MTD"
 
     def test_is_deadline_filing_entry(self, store: Store):
+        due = "2026-05-24T21:00:00+00:00"
         store.upsert_deadline(
-            _deadline(key="met-major", status="met", filed_entry_ids=[7])
+            _deadline(
+                key="met-major",
+                status="met",
+                filed_entry_ids=[7],
+                filed_for_due_at_utc=due,
+            )
         )
         store.upsert_deadline(
             _deadline(
-                key="met-minor", status="met", significance="minor", filed_entry_ids=[8]
+                key="met-minor",
+                status="met",
+                significance="minor",
+                filed_entry_ids=[8],
+                filed_for_due_at_utc=due,
             )
         )
-        store.upsert_deadline(_deadline(key="pending", filed_entry_ids=[9]))
         store.upsert_deadline(
-            _deadline(key="legacy", status="met", source_entry_ids=[1, 10])
+            _deadline(key="pending", filed_entry_ids=[9], filed_for_due_at_utc=due)
+        )
+        store.upsert_deadline(
+            _deadline(key="unrecorded", status="met", source_entry_ids=[1, 10])
+        )
+        # Recorded for an earlier due date: the summary ignores it, so a
+        # change to it needs no regeneration.
+        store.upsert_deadline(
+            _deadline(
+                key="stale",
+                status="met",
+                filed_entry_ids=[11],
+                filed_for_due_at_utc="2026-04-01T21:00:00+00:00",
+            )
         )
         assert store.is_deadline_filing_entry("anthropic-v-dow", 7) is True
-        # minor, not met, and an unrecorded (legacy) row's last source: no.
+        # minor, not met, an unrecorded row's last source, a stale list: no.
         assert store.is_deadline_filing_entry("anthropic-v-dow", 8) is False
         assert store.is_deadline_filing_entry("anthropic-v-dow", 9) is False
         assert store.is_deadline_filing_entry("anthropic-v-dow", 10) is False
+        assert store.is_deadline_filing_entry("anthropic-v-dow", 11) is False
         assert store.is_deadline_filing_entry("other-case", 7) is False
 
 
@@ -1928,9 +1963,10 @@ class TestSchemaMigration:
         s = Store(path)
         cols = {row["name"] for row in s.conn.execute("PRAGMA table_info(deadlines)")}
         assert "filed_entry_ids" in cols
+        # The one-time backfill gave the old row its answer: its last
+        # source isn't in the store, so no filing — [] rather than NULL.
         assert (
-            must(s.get_deadline("anthropic-v-dow", "old-row"))["filed_entry_ids"]
-            is None
+            must(s.get_deadline("anthropic-v-dow", "old-row"))["filed_entry_ids"] == []
         )
         s.upsert_deadline(_deadline(key="old-row", status="met", filed_entry_ids=[2]))
         assert must(s.get_deadline("anthropic-v-dow", "old-row"))[

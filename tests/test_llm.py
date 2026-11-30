@@ -4335,13 +4335,18 @@ class TestVerifyPromptConsolidation:
         assert "order, minute" in p and "endorsement about the filing" in p
 
     def test_mark_filed_asks_for_the_filing_entry_id(self):
-        # The verify pass names the entry that IS the filing, so sync can
-        # record it in deadlines.filed_entry_ids for the summary to link.
+        # The verify pass names the entry that shows the filing was made;
+        # sync records it in deadlines.filed_entry_ids only when the model
+        # also says party_filing: true.
+        import re
+
         p = llm.VERIFY_SYSTEM_PROMPT
         assert (
             '{"type": "MARK_FILED", "entry_id": <eid>, "party_filing": true|false,' in p
         )
-        assert "never an id you were not" in p
+        flat = re.sub(r"\s+", " ", p)
+        assert "the eid of the recent entry that shows the filing was made" in flat
+        assert "never an id you were not shown" in flat
 
     def test_delete_hallucination_rule_requires_source_entry_in_context(self):
         # The new prompt-side rule complements the deterministic guard

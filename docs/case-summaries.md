@@ -126,9 +126,9 @@ For deadlines marked met from now on, the guarantee that a court order or
 minute entry isn't treated as the filing is the model's own judgment when it
 records it — no rule over the docket text second-guesses it.
 
-Deadlines marked met before this was added have no filing recorded. For
-those, the pipeline uses the deadline's last source entry, but only when
-all of these hold:
+Deadlines marked met before this was added had no filing recorded. When you
+upgrade, opening the store fills them in once: for each, it takes the
+deadline's last source entry, but only when all of these hold:
 
 - its docket text names a filer the rule can read, it isn't court-issued (an
   order, minute entry, or judgment), and an amicus brief only counts for an
@@ -140,15 +140,16 @@ all of these hold:
   named second in the caption.
 
 If either party can't be told from the deadline's name or the entry's
-description, the pipeline adds nothing for that deadline: no document and
-no filing date. These rules were checked against every such deadline in the
-store; they are used only for these older deadlines. Deadlines created since
-this was added are never guessed this way: one marked met without a recorded
-filing simply has none.
+description, that deadline gets no filing: no document and no filing date.
+These rules were checked against every such deadline in the store; they run
+only this once, when the store is upgraded, and the answer is stored. Nothing
+is guessed after that: a deadline marked met without a recorded filing
+simply has none. Because the upgrade writes data, back up the store first.
 
 When a second filing is recorded on a deadline that is already met, or a
 recorded filing changes later (for example its PDF becomes available), the
-summary is marked for regeneration. A recorded filing only counts for the
+summary is marked for regeneration. Cancelling a deadline clears its
+recorded filing. A recorded filing only counts for the
 due date it was recorded for: once an extension moves the deadline to a new
 day, the old filing and its date are no longer used, even if the deadline is
 later marked met without a new filing. A time-only change on the same day

@@ -12,7 +12,7 @@ from typing import Any, Optional
 
 import pytest
 
-from case_calendar import summary
+from case_calendar import deadline_dates, filing_backfill, summary
 from case_calendar.courtlistener import CourtListener
 from case_calendar.summary import (
     _assign_document_refs,
@@ -6152,7 +6152,8 @@ def _met_deadline(store, case_id, key, *, due, tz, docket_id, sources, **over):
         "deadline_type": "response",
         "docket_id": docket_id,
         "source_entry_ids": sources,
-        # A row from before the column existed unless the test records one.
+        # A row from before the column existed unless the test records one:
+        # it gets its value from the one-time backfill, as on migration.
         "filed_entry_ids": None,
     }
     row.update(over)
@@ -6161,8 +6162,8 @@ def _met_deadline(store, case_id, key, *, due, tz, docket_id, sources, **over):
     if row["filed_entry_ids"] is not None and "filed_for_due_at_utc" not in over:
         row["filed_for_due_at_utc"] = due
     store.upsert_deadline(row)
-    # A GUESSED filing must name a party filer, judged against the caption;
-    # give an uncaptioned test docket a criminal caption.
+    # The backfill judges a guessed filing against the docket caption; give
+    # an uncaptioned test docket a criminal caption.
     if docket_id is not None:
         meta = store.get_docket_meta(docket_id) or {}
         if not meta.get("case_name"):
@@ -6175,6 +6176,15 @@ def _met_deadline(store, case_id, key, *, due, tz, docket_id, sources, **over):
                     "absolute_url": meta.get("absolute_url"),
                 },
             )
+    if row["filed_entry_ids"] is None:
+        # Simulate a row from before the column: NULL, then the migration's
+        # one-time backfill writes its answer.
+        store.conn.execute(
+            "UPDATE deadlines SET filed_entry_ids=NULL, filed_for_due_at_utc=NULL "
+            "WHERE case_id=? AND deadline_key=?",
+            (case_id, key),
+        )
+        filing_backfill.backfill_filed_entry_ids(store)
     return must(store.get_deadline(case_id, key))
 
 
@@ -6330,7 +6340,9 @@ class TestDeadlineFilings:
         # The real row has nothing recorded (filed_entry_ids NULL), so this
         # also exercises the fallback for rows written before the column.
         row = self._seed_cadc(store, patch_pdf)
-        assert row.get("filed_entry_ids") is None
+        # The real row predates the column; the migration's one-time
+        # backfill credits the response (the audited heuristics accept it).
+        assert row.get("filed_entry_ids") == [486117661]
         calls: list[dict[str, Any]] = []
 
         def _fake(**kwargs):
@@ -6462,7 +6474,7 @@ class TestDeadlineFilings:
             e["id"] for e in summary._deadline_filings(store, [row], [1], [])[1]
         ] == [2]
 
-    def test_accepted_legacy_filing_ids(self, store):
+    def test_backfill_guess_writes_the_filing_and_its_due_date(self, store):
         _seed_criminal_docket(store)
         _store_entry(store, 1, 1, "ORDER", "2026-01-01")
         _store_entry(store, 1, 2, "OPPOSITION by USA as to Doe", "2026-01-05")
@@ -6475,10 +6487,11 @@ class TestDeadlineFilings:
             docket_id=1,
             sources=[1, 2],
         )
-        assert summary.accepted_legacy_filing_ids(store, row) == [2]
-        # A row whose docket was never cached still answers (no group).
+        assert row["filed_entry_ids"] == [2]
+        assert row["filed_for_due_at_utc"] == "2026-01-06T21:00:00+00:00"
+        # A row whose docket was never cached gets no guess (no group).
         orphan = dict(row, docket_id=None)
-        assert summary.accepted_legacy_filing_ids(store, orphan) == []
+        assert filing_backfill.guess_filing(store, orphan) is None
 
     # --- the party check (rows with nothing recorded only) ---
 
@@ -6700,6 +6713,24 @@ class TestDeadlineFilings:
         rows, entries = summary._deadline_filings(store, [row], [1], [])
         assert entries == []
         assert "filed_on" not in rows[0]
+
+    def test_recorded_filing_far_after_due_is_ignored(self, store):
+        # The date check applies to recorded filings too.
+        store.upsert_docket_meta(1, {"docket_number": "x", "court_id": "dcd"})
+        _store_entry(store, 1, 1, "ORDER", "2026-01-01")
+        _store_entry(store, 1, 2, "RESPONSE by USA", "2026-03-01")
+        row = _met_deadline(
+            store,
+            "c",
+            "govt-response",
+            due="2026-01-06T21:00:00+00:00",
+            tz="America/New_York",
+            docket_id=1,
+            sources=[1, 2],
+            filed_entry_ids=[2],
+        )
+        rows, entries = summary._deadline_filings(store, [row], [1], [])
+        assert entries == [] and "filed_on" not in rows[0]
 
     def test_filing_before_the_deadline_was_set_is_ignored(self, store):
         row = self._late_case(
@@ -7064,7 +7095,10 @@ class TestDeadlineFilings:
         )
         same = "The same document body, extracted twice. " * 4
         patch_pdf["texts"] = {2002: same, 3003: "y" * 20_000}
-        entries = store.get_entries_with_documents_by_ids([1], [2, 3])
+        entries = [
+            dict(e, _deadline_keys=["k"], _deadline_titles=["K"])
+            for e in store.get_entries_with_documents_by_ids([1], [2, 3])
+        ]
         docs = summary._filing_documents(
             entries, [{"entry_id": 99, "text": same.upper()}], allow_ocr=False
         )
@@ -7229,7 +7263,7 @@ class TestCourtIssuedAndDueDate:
         ],
     )
     def test_court_issued_heads(self, head):
-        assert summary._is_court_issued({"description": head}) is True
+        assert filing_backfill._is_court_issued({"description": head}) is True
 
     @pytest.mark.parametrize(
         "head",
@@ -7243,23 +7277,23 @@ class TestCourtIssuedAndDueDate:
         ],
     )
     def test_party_filing_heads(self, head):
-        assert summary._is_court_issued({"description": head}) is False
+        assert filing_backfill._is_court_issued({"description": head}) is False
 
     def test_empty_description_falls_back_to_document_description(self):
         entry = {"description": "", "recap_documents": [{"description": "Order"}]}
-        assert summary._is_court_issued(entry) is True
+        assert filing_backfill._is_court_issued(entry) is True
 
     def test_due_local_date_edges(self):
-        assert summary._due_local_date({"due_at_utc": None}) is None
-        assert summary._due_local_date({"due_at_utc": "not a date"}) is None
+        assert deadline_dates.due_local_date({"due_at_utc": None}) is None
+        assert deadline_dates.due_local_date({"due_at_utc": "not a date"}) is None
         assert (
-            summary._due_local_date(
+            deadline_dates.due_local_date(
                 {"due_at_utc": "2026-11-19T03:00:00", "timezone": None}
             )
             == "2026-11-19"
         )
         assert (
-            summary._due_local_date(
+            deadline_dates.due_local_date(
                 {"due_at_utc": "2026-11-19T03:00:00+00:00", "timezone": "Not/AZone"}
             )
             == "2026-11-19"
@@ -7268,26 +7302,32 @@ class TestCourtIssuedAndDueDate:
     def test_filing_timing_without_dates(self):
         dl = {"due_at_utc": "2026-01-06T21:00:00+00:00", "timezone": "UTC"}
         assert (
-            summary._filing_timing(
+            deadline_dates.filing_timing(
                 {"due_at_utc": None}, {"date_filed": "2026-01-01"}, None
             )
             is None
         )
-        assert summary._filing_timing(dl, {"date_filed": None}, None) is None
-        assert summary._filing_timing(dl, {"date_filed": "2026-13-40"}, None) is None
+        assert deadline_dates.filing_timing(dl, {"date_filed": None}, None) is None
         assert (
-            summary._filing_timing(dl, {"date_filed": "2026-01-06"}, None) == "on_time"
+            deadline_dates.filing_timing(dl, {"date_filed": "2026-13-40"}, None) is None
+        )
+        assert (
+            deadline_dates.filing_timing(dl, {"date_filed": "2026-01-06"}, None)
+            == "on_time"
         )
 
     def test_legacy_candidate_malformed_source(self):
-        assert summary._legacy_filing_candidate({"source_entry_ids": [1, "x"]}) is None
+        assert (
+            filing_backfill._legacy_filing_candidate({"source_entry_ids": [1, "x"]})
+            is None
+        )
 
 
 class TestPartyMatching:
     def test_caption_without_v_cannot_be_split(self):
-        assert summary._caption_sides("In re Grand Jury") is None
+        assert filing_backfill._caption_sides("In re Grand Jury") is None
         assert (
-            summary._legacy_filer_matches(
+            filing_backfill._legacy_filer_matches(
                 {"deadline_key": "govt-x"}, {"description": "BRIEF by USA"}, None
             )
             is False
@@ -7295,21 +7335,23 @@ class TestPartyMatching:
 
     def test_respondents_resolve_to_the_government_side(self):
         sides = must(
-            summary._caption_sides("Anthropic PBC v. United States Department of War")
+            filing_backfill._caption_sides(
+                "Anthropic PBC v. United States Department of War"
+            )
         )
         assert sides["gov"] == "B"
-        assert summary._filer_party({"description": _CADC_RESPONSE}, sides) == (
+        assert filing_backfill._filer_party({"description": _CADC_RESPONSE}, sides) == (
             "gov",
             "B",
         )
 
     def test_earliest_by_names_the_filer(self):
-        sides = must(summary._caption_sides("United States v. Ding"))
+        sides = must(filing_backfill._caption_sides("United States v. Ding"))
         entry = {
             "description": "RESPONSE by Linwei Ding 449 Sentencing Memorandum "
             "filed by USA (Fondo, Grant)"
         }
-        assert summary._filer_party(entry, sides) == (None, "B")
+        assert filing_backfill._filer_party(entry, sides) == (None, "B")
 
     @pytest.mark.parametrize(
         "caption,description",
@@ -7329,14 +7371,14 @@ class TestPartyMatching:
         ],
     )
     def test_conflicting_signals_leave_the_filer_unknown(self, caption, description):
-        sides = must(summary._caption_sides(caption))
-        assert summary._filer_party({"description": description}, sides) == (
+        sides = must(filing_backfill._caption_sides(caption))
+        assert filing_backfill._filer_party({"description": description}, sides) == (
             None,
             None,
         )
 
     def test_conflicting_filer_never_matches_a_government_deadline(self):
-        assert not summary._legacy_filer_matches(
+        assert not filing_backfill._legacy_filer_matches(
             {"deadline_key": "govt-response"},
             {
                 "description": "Statement by Linwei Ding of Non-Opposition to the "
@@ -7346,8 +7388,10 @@ class TestPartyMatching:
         )
 
     def test_usa_filer_on_a_caption_without_the_government(self):
-        sides = must(summary._caption_sides("Garciaguirre v. Samsung Electronics"))
-        assert summary._filer_party({"description": "BRIEF by USA"}, sides) == (
+        sides = must(
+            filing_backfill._caption_sides("Garciaguirre v. Samsung Electronics")
+        )
+        assert filing_backfill._filer_party({"description": "BRIEF by USA"}, sides) == (
             None,
             None,
         )
@@ -7355,36 +7399,39 @@ class TestPartyMatching:
     def test_amicus_deadline_needs_amicus_filer(self):
         caption = "Anthropic PBC v. U.S. Department of War"
         amicus = {"description": "Brief of Amici Curiae filed byFormer Officials."}
-        assert summary._legacy_filer_matches(
+        assert filing_backfill._legacy_filer_matches(
             {"deadline_key": "amicus-briefs"}, amicus, caption
         )
-        assert not summary._legacy_filer_matches(
+        assert not filing_backfill._legacy_filer_matches(
             {"deadline_key": "joint-status-report"}, amicus, caption
         )
 
     def test_joint_deadline_needs_a_joint_filing(self):
         caption = "United States v. Doe"
         dl = {"deadline_key": "joint-status-report"}
-        assert summary._legacy_filer_matches(
+        assert filing_backfill._legacy_filer_matches(
             dl, {"description": "Joint STATUS REPORT by USA as to DOE"}, caption
         )
-        assert not summary._legacy_filer_matches(
+        assert not filing_backfill._legacy_filer_matches(
             dl, {"description": "STATUS REPORT by USA as to DOE"}, caption
         )
 
     def test_appellant_matches_only_the_same_word(self):
         caption = "United States v. Doe"
         dl = {"deadline_key": "appellant-brief"}
-        assert summary._legacy_filer_matches(
+        assert filing_backfill._legacy_filer_matches(
             dl, {"description": "BRIEF filed by Appellant John Doe"}, caption
         )
-        assert not summary._legacy_filer_matches(
+        assert not filing_backfill._legacy_filer_matches(
             dl, {"description": "BRIEF filed by John Doe"}, caption
         )
 
     def test_no_filer_in_description(self):
-        sides = must(summary._caption_sides("United States v. Doe"))
-        assert summary._filer_party({"description": None}, sides) == (None, None)
+        sides = must(filing_backfill._caption_sides("United States v. Doe"))
+        assert filing_backfill._filer_party({"description": None}, sides) == (
+            None,
+            None,
+        )
 
     def test_caption_comes_from_the_deadline_docket_else_the_filing_docket(self, store):
         store.upsert_docket_meta(1, {"docket_number": "x", "court_id": "dcd"})
@@ -7397,11 +7444,12 @@ class TestPartyMatching:
             },
         )
         assert (
-            summary._caption_for(store, {"docket_id": 1}, {"docket_id": 2})
+            filing_backfill._caption_for(store, {"docket_id": 1}, {"docket_id": 2})
             == "United States v. Doe"
         )
         assert (
-            summary._caption_for(store, {"docket_id": None}, {"docket_id": 1}) is None
+            filing_backfill._caption_for(store, {"docket_id": None}, {"docket_id": 1})
+            is None
         )
 
 
@@ -7492,7 +7540,9 @@ class TestLegacyGuessNeedsANamedPartyFiler:
         assert rows[0]["filed_on"] == "2026-01-05"
 
     def test_names_party_filer_needs_a_caption(self):
-        assert not summary._names_party_filer({"description": "BRIEF by USA"}, None)
+        assert not filing_backfill._names_party_filer(
+            {"description": "BRIEF by USA"}, None
+        )
 
 
 class TestShortSurnameParty:
@@ -7519,9 +7569,12 @@ class TestShortSurnameParty:
         ],
     )
     def test_defendant_filing_mentioning_the_government_is_unknown(self, caption, desc):
-        sides = must(summary._caption_sides(caption))
-        assert summary._filer_party({"description": desc}, sides) == (None, None)
-        assert not summary._legacy_filer_matches(
+        sides = must(filing_backfill._caption_sides(caption))
+        assert filing_backfill._filer_party({"description": desc}, sides) == (
+            None,
+            None,
+        )
+        assert not filing_backfill._legacy_filer_matches(
             {
                 "deadline_key": "govt-jury-instructions-briefing",
                 "title": "Government's brief regarding jury instructions",
@@ -7531,11 +7584,11 @@ class TestShortSurnameParty:
         )
 
     def test_leading_role_word_still_counts(self):
-        sides = must(summary._caption_sides("United States v. Wei"))
-        assert summary._filer_party(
+        sides = must(filing_backfill._caption_sides("United States v. Wei"))
+        assert filing_backfill._filer_party(
             {"description": "RESPONSE in Opposition by USA as to Jinchao Wei"}, sides
         ) == ("gov", "A")
-        assert summary._filer_party(
+        assert filing_backfill._filer_party(
             {
                 "description": "STATUS REPORT filed by Plaintiff United States of America."
             },
@@ -7543,7 +7596,7 @@ class TestShortSurnameParty:
         ) == ("plaintiff", "A")
 
     def test_26_1049_respondents_still_accepted(self):
-        assert summary._legacy_filer_matches(
+        assert filing_backfill._legacy_filer_matches(
             {"deadline_key": _CADC_KEY},
             {"description": _CADC_RESPONSE},
             "Anthropic PBC v. United States Department of War",
@@ -7569,20 +7622,99 @@ class TestLegacyAmicusAndPublicDefender:
         ],
     )
     def test_amicus_is_read_from_the_title_or_filer_only(self, head, amicus):
-        assert summary._is_amicus_filing({"description": head}) is amicus
+        assert filing_backfill._is_amicus_filing({"description": head}) is amicus
 
     def test_response_to_an_amicus_brief_keeps_its_filer(self):
-        sides = must(summary._caption_sides("United States v. Doe"))
-        assert summary._filer_party(
+        sides = must(filing_backfill._caption_sides("United States v. Doe"))
+        assert filing_backfill._filer_party(
             {"description": "RESPONSE by USA to Amici Curiae brief"}, sides
         ) == ("gov", "A")
 
     def test_federal_public_defender_is_not_the_government(self):
-        sides = must(summary._caption_sides("United States v. Smithson"))
-        assert summary._filer_party(
+        sides = must(filing_backfill._caption_sides("United States v. Smithson"))
+        assert filing_backfill._filer_party(
             {
                 "description": "MOTION by John Smithson, Federal Public Defender (Doe, J)"
             },
             sides,
         ) == (None, "B")
-        assert summary._GOV_PARTY_RE.search("Federal Housing Finance Agency")
+        assert filing_backfill._GOV_PARTY_RE.search("Federal Housing Finance Agency")
+
+
+class TestFilingDocumentLimits:
+    """The deadline limit is exact, and text extraction is capped."""
+
+    def test_one_filing_that_met_three_deadlines_brings_in_two(self, monkeypatch):
+        monkeypatch.setattr(
+            summary,
+            "_attach_text",
+            lambda entries, **_: [
+                {
+                    "entry_id": entries[0]["id"],
+                    "text": "omnibus brief",
+                    "date_filed": "2026-01-01",
+                }
+            ],
+        )
+        docs = summary._filing_documents(
+            [
+                {
+                    "id": 1,
+                    "_deadline_keys": ["a", "b", "c"],
+                    "_deadline_titles": ["A", "B", "C"],
+                }
+            ],
+            [],
+            allow_ocr=False,
+        )
+        assert docs[0]["deadline_keys"] == ["a", "b"]
+        assert docs[0]["deadline_titles"] == ["A", "B"]
+
+    def test_a_filing_for_a_third_deadline_is_skipped(self, monkeypatch):
+        monkeypatch.setattr(
+            summary,
+            "_attach_text",
+            lambda entries, **_: [
+                {
+                    "entry_id": entries[0]["id"],
+                    "text": f"t{entries[0]['id']}",
+                    "date_filed": "2026-01-01",
+                }
+            ],
+        )
+        docs = summary._filing_documents(
+            [
+                {"id": 1, "_deadline_keys": ["a", "b"], "_deadline_titles": ["A", "B"]},
+                {"id": 2, "_deadline_keys": ["c"], "_deadline_titles": ["C"]},
+                {"id": 3, "_deadline_keys": ["a"], "_deadline_titles": ["A"]},
+            ],
+            [],
+            allow_ocr=False,
+        )
+        assert [d["entry_id"] for d in docs] == [1, 3]
+
+    def test_a_candidate_with_no_deadline_is_skipped(self, monkeypatch):
+        monkeypatch.setattr(
+            summary,
+            "_attach_text",
+            lambda entries, **_: pytest.fail("no extraction for a deadline-less entry"),
+        )
+        assert summary._filing_documents([{"id": 1}], [], allow_ocr=False) == []
+
+    def test_text_extraction_attempts_are_capped(self, monkeypatch):
+        calls: list[int] = []
+
+        def unreadable(entries, **_):
+            calls.append(entries[0]["id"])
+            return []
+
+        monkeypatch.setattr(summary, "_attach_text", unreadable)
+        summary._filing_documents(
+            [
+                {"id": i, "_deadline_keys": [f"k{i % 2}"], "_deadline_titles": ["t"]}
+                for i in range(40)
+            ],
+            [],
+            allow_ocr=True,
+        )
+        assert len(calls) == summary._FILING_MAX_ATTEMPTS == 6

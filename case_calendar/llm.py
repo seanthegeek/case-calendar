@@ -1215,9 +1215,9 @@ DEADLINE-ONLY action (DO NOT emit for hearing candidates):
 - {"type": "MARK_FILED", "entry_id": <eid>, "party_filing": true|false,
    "reason": "..."}
   Recent entries show the required filing was made — the deadline is
-  met. ``entry_id`` is the eid of the recent entry that IS the filing
-  (copy it from the entry's "eid=" label; never an id you were not
-  shown). ``party_filing`` is required: true only when that entry is
+  met. ``entry_id`` is the eid of the recent entry that shows the filing
+  was made (copy it from the entry's "eid=" label; never an id you were
+  not shown). ``party_filing`` is required: true only when that entry is
   itself the document filed to meet the deadline (by a party, or by an
   amicus for an amicus deadline); false when it is an order, minute
   entry, clerk's note, or endorsement about the filing.

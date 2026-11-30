@@ -30,16 +30,18 @@ adheres to [Semantic Versioning][semver].
   their response on November 18, 2026". A late filing reaches the model
   without its date or its docket text. A recorded filing stops counting once
   an extension moves the deadline to a new day. Deadlines marked met before
-  this change (and only those) use their last source entry instead, judged
-  by rules checked against every such deadline in the store: it must name a
-  filer the rules can read, not be court-issued, be an amicus brief only for
-  an amicus deadline, come from the party the deadline calls on, and pass
-  the date check; otherwise they get nothing. A second filing on a met
-  deadline, or a later change to a recorded filing (its PDF becoming
-  available), marks the summary for regeneration. **Back up the store
-  before upgrading** — opening it adds the two columns (copy the `.sqlite`
-  file together with its `-wal` and `-shm` files, or run
-  `PRAGMA wal_checkpoint(TRUNCATE)` first). Run
+  this change get their filing once, when the upgraded code first opens the
+  store: the deadline's last source entry, judged by rules checked against
+  every such deadline in the store (it must name a filer the rules can read,
+  not be court-issued, be an amicus brief only for an amicus deadline, come
+  from the party the deadline calls on, and pass the date check), or none.
+  The answer is stored; nothing is guessed after that. A second filing on a
+  met deadline, or a later change to a recorded filing (its PDF becoming
+  available), marks the summary for regeneration; cancelling a deadline
+  clears its recorded filing. **Back up the store before upgrading: opening
+  it adds two columns and writes the one-time filing values into every
+  deadline row** (copy the `.sqlite` file together with its `-wal` and
+  `-shm` files, or run `PRAGMA wal_checkpoint(TRUNCATE)` first). Run
   `case-calendar summarize --force` afterwards to regenerate existing
   summaries.
 - **Two reconcile tests no longer depend on today's date.** The

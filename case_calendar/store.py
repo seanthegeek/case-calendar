@@ -34,6 +34,8 @@ from pathlib import Path
 from typing import Any, Iterable, Iterator, Optional
 from zoneinfo import ZoneInfo
 
+from .deadline_dates import recorded_for_current_due
+
 log = logging.getLogger(__name__)
 
 
@@ -163,7 +165,7 @@ CREATE TABLE IF NOT EXISTS deadlines (
     m365_event_id TEXT,
     docket_id INTEGER,            -- docket whose entry most recently updated this row
     source_entry_ids TEXT NOT NULL, -- JSON list of entry IDs
-    filed_entry_ids TEXT,         -- JSON list of the entry IDs recorded as the filing(s) that met the deadline; [] = none recorded (every new row starts here); NULL = the row predates the column
+    filed_entry_ids TEXT,         -- JSON list of the entry IDs recorded as the filing(s) that met the deadline; [] = none recorded. Never NULL after _migrate's one-time backfill (filing_backfill)
     filed_for_due_at_utc TEXT,    -- the due_at_utc the recorded filings met; the summary ignores them once the row's due date moves
     last_updated TEXT NOT NULL,
     PRIMARY KEY (case_id, deadline_key)
@@ -342,10 +344,9 @@ class Store:
             ("hearings", "audit_notes", "TEXT"),
             ("deadlines", "audit_notes", "TEXT"),
             # The docket entries recorded as the filing that met a deadline
-            # (MARK_FILED). NULL on every row written before the column
-            # existed — the summary pipeline falls back to inferring the
-            # filing from source_entry_ids for those (see
-            # summary._legacy_filing_candidate).
+            # (MARK_FILED). Rows written before the column existed get their
+            # value from the one-time backfill at the end of _migrate
+            # (filing_backfill), so no row stays NULL.
             ("deadlines", "filed_entry_ids", "TEXT"),
             # The due date the recorded filings met (see upsert_deadline).
             ("deadlines", "filed_for_due_at_utc", "TEXT"),
@@ -395,6 +396,18 @@ class Store:
         # logical PACER docket. Non-destructive — the old table is renamed
         # to case_summaries_pre_group_migration as a rollback escape hatch.
         self._migrate_case_summaries_to_group_key()
+        # Give every deadline row without a filed_entry_ids value (rows from
+        # before the column existed, or from earlier builds of this change)
+        # its one-time answer: the filing the audited heuristics credit, or
+        # []. Idempotent — only NULL rows are touched and none remain after —
+        # and the import is lazy and only happens when such a row exists, so
+        # the store doesn't load the summary pipeline otherwise.
+        if self.conn.execute(
+            "SELECT 1 FROM deadlines WHERE filed_entry_ids IS NULL LIMIT 1"
+        ).fetchone():
+            from .filing_backfill import backfill_filed_entry_ids
+
+            backfill_filed_entry_ids(self)
 
     def _migrate_audit_segments(self) -> None:
         """Split existing [verify-pass] / [dedupe] paragraphs out of `notes`
@@ -1619,18 +1632,12 @@ class Store:
         # (new deadline / status change / reschedule) flags the summary
         # stale while a metadata-only re-save does not.
         #
-        # ``filed_entry_ids`` has three states (see the schema comment):
-        # NULL = the row predates the column (the summary may guess its
-        # filing), [] = no filing recorded, a list = the recorded filings.
-        # - A brand-new row whose caller doesn't mention the field starts at
-        #   [] here, so no caller can forget and leave a new row looking like
-        #   a pre-column one. A caller that copies a stored row (the
-        #   drift-heal rename re-inserts dict(row)) passes its value through,
-        #   so a pre-column row keeps its NULL.
-        # - On an update, ``None`` (a reschedule that builds a fresh dict)
-        #   keeps the stored value through COALESCE; callers that copy the
-        #   stored row (title heal, verify pass, CANCEL_DEADLINE) pass the
-        #   stored value back.
+        # ``filed_entry_ids`` is [] (no filing recorded) or a list of recorded
+        # filings — never NULL once ``_migrate`` has run its one-time
+        # backfill. A new row starts at [] whatever its caller passes. On an
+        # update, ``None`` (a reschedule that builds a fresh dict) keeps the
+        # stored value through COALESCE; callers that copy the stored row
+        # (the title heal, the verify pass) pass it back.
         prior = self.conn.execute(
             "SELECT status, due_at_utc, docket_id, filed_entry_ids FROM deadlines "
             "WHERE case_id=? AND deadline_key=?",
@@ -1645,7 +1652,15 @@ class Store:
         # path that can move a row: no path can forget it. Same COALESCE
         # rule as filed_entry_ids.
         filed_ids = d.get("filed_entry_ids")
-        if prior is None and "filed_entry_ids" not in d:
+        if prior is None and filed_ids is None:
+            filed_ids = []
+        # A cancelled deadline has no filing that met it: clear both columns
+        # explicitly (the SQL below writes NULL for filed_for_due_at_utc on
+        # cancel, which COALESCE would otherwise refuse). Without this a
+        # struck filing came back when the deadline was re-added for the same
+        # day and then marked met without naming a filing.
+        cancelled = d["status"] == "cancelled"
+        if cancelled:
             filed_ids = []
         self.conn.execute(
             """
@@ -1668,9 +1683,12 @@ class Store:
               docket_id=COALESCE(excluded.docket_id, deadlines.docket_id),
               source_entry_ids=excluded.source_entry_ids,
               filed_entry_ids=COALESCE(excluded.filed_entry_ids, deadlines.filed_entry_ids),
-              filed_for_due_at_utc=COALESCE(
-                  excluded.filed_for_due_at_utc, deadlines.filed_for_due_at_utc
-              ),
+              filed_for_due_at_utc=CASE
+                  WHEN excluded.status = 'cancelled' THEN NULL
+                  ELSE COALESCE(
+                      excluded.filed_for_due_at_utc, deadlines.filed_for_due_at_utc
+                  )
+              END,
               last_updated=excluded.last_updated
             """,
             (
@@ -1688,7 +1706,7 @@ class Store:
                 d.get("docket_id"),
                 json.dumps(d.get("source_entry_ids", [])),
                 json.dumps(list(filed_ids)) if filed_ids is not None else None,
-                d.get("filed_for_due_at_utc"),
+                None if cancelled else d.get("filed_for_due_at_utc"),
                 _now(),
             ),
         )
@@ -1754,12 +1772,14 @@ class Store:
         filing changes later (its PDF becomes available, say): the summary
         links and reads that filing, so its document matters to the prose
         even though the entry is neither a primary document nor a
-        disposition. Rows with nothing recorded never match — the legacy
-        fallback's inferred filing is not tracked here. ``docket_ids``
-        limits it to deadlines on those dockets (the entry's docket group).
+        disposition. Only a list recorded for the row's CURRENT due date
+        counts — the summary ignores the others, so a change to one of
+        their entries needs no regeneration. ``docket_ids`` limits it to
+        deadlines on those dockets (the entry's docket group).
         """
         rows = self.conn.execute(
-            "SELECT filed_entry_ids, docket_id FROM deadlines "
+            "SELECT filed_entry_ids, docket_id, due_at_utc, timezone, "
+            "filed_for_due_at_utc FROM deadlines "
             "WHERE case_id=? AND status='met' "
             "AND COALESCE(significance, '') != 'minor' "
             "AND filed_entry_ids IS NOT NULL",
@@ -1770,7 +1790,9 @@ class Store:
             rows = [r for r in rows if r["docket_id"] in wanted]
         target = int(entry_id)
         return any(
-            target in _decode_source_entry_ids(r["filed_entry_ids"]) for r in rows
+            recorded_for_current_due(dict(r))
+            and target in _decode_source_entry_ids(r["filed_entry_ids"])
+            for r in rows
         )
 
     # --- case summaries ---

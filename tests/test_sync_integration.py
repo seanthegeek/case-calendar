@@ -15,6 +15,7 @@ import pytest
 
 from case_calendar import llm as llm_mod
 from case_calendar import store as store_mod
+from case_calendar import filing_backfill
 from case_calendar import summary as summary_mod
 from case_calendar.store import Store
 from case_calendar.sync import (
@@ -8069,45 +8070,69 @@ class TestDeadlineFiledEntryIds:
             "MARK_FILED without a usable entry_id" in r.message for r in caplog.records
         )
 
-    def test_drift_merge_combines_filed_entry_ids(self, store):
+    _OLD = "2026-01-06T21:00:00+00:00"
+    _NEW = "2026-03-03T05:00:00+00:00"
+
+    def _drift_pair(self, store, base, sibling, *, due=None):
+        """Seed a base / base-2 drift pair at one due slot. ``base`` and
+        ``sibling`` are ``(filed_entry_ids, filed_for_due_at_utc)``."""
+        due = due or self._NEW
         for did in (100, 101):
             store.upsert_docket_meta(
                 did, {"court_id": "tnmd", "docket_number": "3:23-cr-00088"}
             )
-        slot = "2026-06-30T21:00:00+00:00"
-        for key, did, sources, filed in (
-            ("reply-brief", 100, [1, 2], [2]),
-            ("reply-brief-2", 101, [2, 4], [2, 4]),  # 2: already recorded on base
-            ("status-report", 100, [5], None),
-            ("status-report-2", 101, [6, 7], [7]),
-            ("response", 100, [8], None),
-            ("response-2", 101, [9], None),
+        for key, did, (filed, filed_for) in (
+            ("reply-brief", 100, base),
+            ("reply-brief-2", 101, sibling),
         ):
             store.upsert_deadline(
                 {
                     "case_id": "us-v-x",
                     "deadline_key": key,
                     "title": key,
-                    "due_at_utc": slot,
+                    "due_at_utc": due,
                     "timezone": "America/Chicago",
                     "status": "met",
                     "significance": "major",
                     "docket_id": did,
-                    "source_entry_ids": sources,
+                    "source_entry_ids": [1, 2, 3, 4],
                     "filed_entry_ids": filed,
+                    "filed_for_due_at_utc": filed_for,
                 }
             )
         heal_drifted_deadline_keys(store, apply=True)
-        assert must(store.get_deadline("us-v-x", "reply-brief"))["filed_entry_ids"] == [
-            2,
-            4,
-        ]
-        # Only the -N row had a recorded filing: it carries over.
-        assert must(store.get_deadline("us-v-x", "status-report"))[
-            "filed_entry_ids"
-        ] == [7]
-        # Neither recorded one: the survivor stays "nothing recorded".
-        assert must(store.get_deadline("us-v-x", "response"))["filed_entry_ids"] is None
+        assert store.get_deadline("us-v-x", "reply-brief-2") is None
+        return must(store.get_deadline("us-v-x", "reply-brief"))
+
+    def test_drift_merge_keeps_the_current_filing_from_the_sibling(self, store):
+        # Base holds a filing for an OLD due date, the -2 row the current
+        # one: the merge must keep the current filing.
+        d = self._drift_pair(store, ([2], self._OLD), ([4], self._NEW))
+        assert d["filed_entry_ids"] == [4]
+        assert d["filed_for_due_at_utc"] == self._NEW
+
+    def test_drift_merge_does_not_revive_a_stale_sibling_filing(self, store):
+        d = self._drift_pair(store, ([4], self._NEW), ([2], self._OLD))
+        assert d["filed_entry_ids"] == [4]
+        assert d["filed_for_due_at_utc"] == self._NEW
+
+    def test_drift_merge_folds_two_current_lists(self, store):
+        d = self._drift_pair(store, ([2], self._NEW), ([2, 4], self._NEW))
+        assert d["filed_entry_ids"] == [2, 4]
+        assert d["filed_for_due_at_utc"] == self._NEW
+
+    def test_drift_merge_keeps_a_backfilled_filing_against_an_empty_sibling(
+        self, store
+    ):
+        # The backfill stamps a credited guess with the row's due date, so a
+        # merge with a newer row that has [] keeps it (the B3 shape).
+        d = self._drift_pair(store, ([2], self._OLD), ([], None), due=self._OLD)
+        assert d["filed_entry_ids"] == [2]
+        assert d["filed_for_due_at_utc"] == self._OLD
+
+    def test_drift_merge_with_nothing_current_records_nothing(self, store):
+        d = self._drift_pair(store, ([2], self._OLD), ([], None))
+        assert d["filed_entry_ids"] == []
 
     def test_reprocessing_a_recorded_filing_marks_summary_stale(
         self, store, case, monkeypatch
@@ -8202,10 +8227,14 @@ class TestDeadlineFilingReviewFixes:
             ],
         )
         store.upsert_docket_meta(100, caption)
-        # Make it a row from before filings were recorded.
-        store.conn.execute("UPDATE deadlines SET filed_entry_ids=NULL")
+        # Make it a row from before filings were recorded, then run the
+        # migration's one-time backfill, which credits entry 2.
+        store.conn.execute(
+            "UPDATE deadlines SET filed_entry_ids=NULL, filed_for_due_at_utc=NULL"
+        )
+        filing_backfill.backfill_filed_entry_ids(store)
         rows, _ = summary_mod._deadline_filings(store, [self._row(store)], [100], [])
-        assert rows[0]["filed_on"] == "2026-06-03"  # the fallback credits entry 2
+        assert rows[0]["filed_on"] == "2026-06-03"
         self._run(
             store,
             case,
@@ -8282,6 +8311,7 @@ class TestDeadlineFilingReviewFixes:
                 "docket_id": 200,
                 "source_entry_ids": [9, 2],
                 "filed_entry_ids": [2],
+                "filed_for_due_at_utc": "2026-06-04T20:00:00+00:00",
             }
         )
         group = ("1:25-cr-00001-X", "mad")
@@ -8501,10 +8531,11 @@ _PARTY_FILING_SHAPES = [
         True,
     ),
     (
-        "government spelled out, short-surname docket (us-v-wei)",
+        "government on a short-surname docket (us-v-wei 418072987)",
         "United States v. Wei",
-        "RESPONSE in Opposition by United States of America as to Jinchao Wei re "
-        "70 MOTION to Continue Jury Trial",
+        "RESPONSE in Opposition by USA as to Jinchao Wei re 70 MOTION to Continue "
+        "Jury Trial (Parmley, John)** QC email sent. Multi-Pleading Filing entered "
+        "as One Pleading . ** (mjw). (Entered: 03/03/2025)",
         True,
     ),
 ]
@@ -8798,39 +8829,176 @@ class TestFilingTiedToDueDate:
         assert entries == [] and "filed_on" not in rows[0]
 
 
-class TestNotAFilingOnPreColumnRows:
-    """An extractor MARK_FILED the model says is not the filing, on a row
-    that predates the column."""
+class TestCancellationClearsTheFiling:
+    """Cancelling a deadline clears its recorded filing (both columns), so a
+    re-add for the same day can't bring the struck filing back."""
 
-    def _seed(self, store, monkeypatch, status):
-        _filing_run(
+    def _setup(self, store):
+        store.upsert_docket_meta(
+            1,
+            {
+                "docket_number": "x",
+                "court_id": "dcd",
+                "case_name": "United States v. Smith",
+            },
+        )
+        entries = {}
+        for eid, text, date in (
+            (1, "ORDER: government response due 1/6/2026", "2026-01-01"),
+            (2, "RESPONSE in Opposition by USA as to John Smith", "2026-01-05"),
+            (
+                3,
+                "ORDER striking response 2 and vacating the response deadline",
+                "2026-01-05",
+            ),
+            (
+                4,
+                "ORDER: government shall file a corrected response by 1/6/2026",
+                "2026-01-05",
+            ),
+            (5, "ORDER noting corrected response received", "2026-01-06"),
+        ):
+            store.mark_entry(
+                1,
+                eid,
+                f"{date}T00:00:00+00:00",
+                f"fp{eid}",
+                date_filed=date,
+                entry_number=eid,
+                description=text,
+            )
+            entries[eid] = {
+                "id": eid,
+                "description": text,
+                "date_filed": date,
+                "entry_number": eid,
+                "recap_documents": [],
+            }
+        syncer = CaseSyncer(FakeCourtListener(dockets={}), store)
+        case = CaseConfig(case_id="c", name="X", dockets=[1], calendar="x")
+
+        def act(eid, **a):
+            syncer._apply_deadline_action(
+                case,
+                1,
+                "America/New_York",
+                entries[eid],
+                {"deadline_key": "govt-response", **a},
+            )
+
+        act(
+            1, type="ADD_DEADLINE", title="Government response", local_date="2026-01-06"
+        )
+        act(2, type="MARK_FILED", party_filing=True)
+        act(3, type="CANCEL_DEADLINE")
+        d = must(store.get_deadline("c", "govt-response"))
+        assert d["status"] == "cancelled"
+        assert d["filed_entry_ids"] == [] and d["filed_for_due_at_utc"] is None
+        act(4, type="ADD_DEADLINE", local_date="2026-01-06")
+        return syncer, case, act
+
+    def _summary(self, store):
+        d = must(store.get_deadline("c", "govt-response"))
+        return d, summary_mod._deadline_filings(store, [d], [1], [])
+
+    def test_readd_then_met_without_an_id_has_no_filing(self, store):
+        syncer, case, _ = self._setup(store)
+        syncer._apply_verify_deadline_action(
+            case,
+            1,
+            "America/New_York",
+            must(store.get_deadline("c", "govt-response")),
+            {"type": "MARK_FILED"},
+            recent_entries=[],
+        )
+        d, (rows, entries) = self._summary(store)
+        assert d["status"] == "met" and d["filed_entry_ids"] == []
+        assert entries == [] and "filed_on" not in rows[0]
+
+    def test_readd_then_met_by_an_order_has_no_filing(self, store):
+        _, _, act = self._setup(store)
+        act(5, type="MARK_FILED", party_filing=False)
+        d, (rows, entries) = self._summary(store)
+        assert d["status"] == "met" and d["filed_entry_ids"] == []
+        assert entries == [] and "filed_on" not in rows[0]
+
+
+class TestPartyFilingCounts:
+    """Each sync logs how the model answered party_filing — the way to tell
+    whether filings are being recorded at all."""
+
+    def test_counts_true_false_and_missing_and_logs_them(
+        self, store, monkeypatch, caplog
+    ):
+        import logging
+
+        syncer, case = _filing_run(
             store,
             monkeypatch,
             {1: [_ADD]},
             [_entry(1, "ORDER: response due by 6/4/2026", "2026-05-20")],
         )
-        store.conn.execute(
-            "UPDATE deadlines SET filed_entry_ids=NULL, status=?, source_entry_ids=?",
-            (status, json.dumps([1, 2]) if status == "met" else json.dumps([1])),
+        for action in (
+            {"type": "MARK_FILED", "party_filing": True},
+            {"type": "MARK_FILED", "party_filing": False},
+            {"type": "MARK_FILED", "party_filing": "true"},
+            {"type": "MARK_FILED"},
+        ):
+            syncer._count_party_filing(action)
+        assert syncer.party_filing_counts == {"true": 1, "false": 2, "missing": 1}
+        with caplog.at_level(logging.INFO, logger="case_calendar.sync"):
+            syncer._log_party_filing_counts("us-v-x")
+        assert any(
+            "party_filing answers for case=us-v-x: 1 true, 2 false, 1 missing"
+            in r.message
+            for r in caplog.records
         )
+        assert syncer.party_filing_counts == {"true": 0, "false": 0, "missing": 0}
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger="case_calendar.sync"):
+            syncer._log_party_filing_counts("us-v-x")  # nothing to report
+        assert not caplog.records
 
-    def _mark_not_a_filing(self, store, monkeypatch):
-        order = {"type": "MARK_FILED", "deadline_key": _KEY, "party_filing": False}
-        _filing_run(
+    def test_both_paths_count(self, store, monkeypatch):
+        mark = {"type": "MARK_FILED", "deadline_key": _KEY}
+        syncer, case = _filing_run(
             store,
             monkeypatch,
-            {3: [order]},
-            [_entry(3, "RESPONSE in Opposition by USA", "2026-06-04")],
+            {1: [_ADD], 2: [mark]},
+            [
+                _entry(1, "ORDER: response due by 6/4/2026", "2026-05-20"),
+                _entry(2, "RESPONSE in Opposition by USA", "2026-06-03"),
+            ],
         )
-        return must(store.get_deadline("us-v-x", _KEY))
+        syncer._apply_verify_deadline_action(
+            case,
+            100,
+            "America/New_York",
+            must(store.get_deadline("us-v-x", _KEY)),
+            {"type": "MARK_FILED", "entry_id": 2, "party_filing": False},
+            recent_entries=[{"entry_id": 2}],
+        )
+        assert syncer.party_filing_counts == {"true": 0, "false": 1, "missing": 1}
 
-    def test_pending_pre_column_row_becomes_none_recorded(self, store, monkeypatch):
-        self._seed(store, monkeypatch, "pending")
-        d = self._mark_not_a_filing(store, monkeypatch)
-        assert d["status"] == "met" and d["filed_entry_ids"] == []
+    def test_sync_case_logs_and_resets_the_counts(self, store, monkeypatch, caplog):
+        import logging
 
-    def test_met_pre_column_row_keeps_its_null(self, store, monkeypatch):
-        # Still covered by the audited fallback.
-        self._seed(store, monkeypatch, "met")
-        d = self._mark_not_a_filing(store, monkeypatch)
-        assert d["status"] == "met" and d["filed_entry_ids"] is None
+        mark = {"type": "MARK_FILED", "deadline_key": _KEY}
+        make_llm_stub(monkeypatch, by_entry={1: [_ADD], 2: [mark]})
+        case = CaseConfig(
+            case_id="us-v-x", name="United States v. X", dockets=[100], calendar="cyber"
+        )
+        cl = FakeCourtListener(
+            dockets={100: _docket()},
+            entries={
+                100: [
+                    _entry(1, "ORDER: response due by 6/4/2026", "2026-05-20"),
+                    _entry(2, "RESPONSE in Opposition by USA", "2026-06-03"),
+                ]
+            },
+        )
+        syncer = CaseSyncer(cl, store)
+        with caplog.at_level(logging.INFO, logger="case_calendar.sync"):
+            syncer.sync_case(case)
+        assert any("0 true, 0 false, 1 missing" in r.message for r in caplog.records)
+        assert syncer.party_filing_counts == {"true": 0, "false": 0, "missing": 0}

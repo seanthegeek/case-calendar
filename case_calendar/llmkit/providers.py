@@ -442,6 +442,10 @@ def _call_anthropic(
         # or "Grammar compilation timed out" after ~3 minutes) even though the
         # schema sits within every documented strict limit — 16 union-typed
         # params exactly AT the 16 cap, 16 optional params under the 24 cap.
+        # (Those counts are from that day, when an action had 17 fields. Adding
+        # ``party_filing`` in Nov 2026 made it 18 fields and 17 union-typed
+        # params — one past the documented 16-union strict cap — which has no
+        # runtime effect because strict mode isn't used.)
         # Anthropic support confirmed the cause: an internal compiled-grammar
         # complexity ceiling beyond the documented caps, dominated by OPTIONAL
         # parameters (each one roughly doubles part of the grammar state space).
@@ -451,7 +455,7 @@ def _call_anthropic(
         # and only compiles at 9 (deadline-only). We stay on plain forced
         # tool-use anyway: all-required is the exact shape that halved Gemini's
         # recall in the benchmark and it inflates output tokens (every action
-        # emits all 17 fields, mostly null), and splitting the schema doubles
+        # emits every field, mostly null), and splitting the schema doubles
         # per-entry calls and breaks the single hearing-vs-deadline decision (a
         # forced deadline-only probe relabeled a sentencing hearing
         # ADD_DEADLINE). Plain forced tool-use handles this schema and was
