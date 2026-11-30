@@ -17,7 +17,15 @@ how the deployment scripts fit the dev → prod workflow.
 `deadlines.filed_entry_ids` column.** The first time that version opens a
 store — any command, including `show` and every script's dry run — it adds
 the column and writes a one-time value into every deadline row (see the
-CHANGELOG). A dry run does not avoid that write.
+CHANGELOG). A dry run does not avoid that write. Stop the `serve` service
+before that first open, too: an old `serve` still running alongside can add
+deadline rows the new version would then have to guess a filing for.
+`upgrade-prod` already stops the service before it pulls the new code and
+runs `emit` (the first open by the new code), but it does not back up the
+prod store first. `sync-via-prod` pulls the new code and runs `sync` while
+the old `serve` is still running (it restarts the service afterwards), and
+it backs up only the local dev store — so for this upgrade, stop the service
+and back up the prod store by hand before running it.
 
 ## Maintenance (Python)
 

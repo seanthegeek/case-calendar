@@ -7222,6 +7222,171 @@ class TestDeadlineFilings:
         ]
         assert "filing_refs" not in pending and "filed_on" not in pending
 
+    def _overflow_with_filings(
+        self, store, patch_pdf, monkeypatch, *, retry_overflows=False
+    ):
+        """Seed 26-1049 with its recorded response; the fake model overflows
+        whenever filings are in the prompt (and, if asked, without them)."""
+        self._seed_cadc(store, patch_pdf, filed_entry_ids=[486117661])
+        calls: list[dict[str, Any]] = []
+
+        def _fake(**kwargs):
+            calls.append(kwargs)
+            if kwargs.get("filing_documents") or retry_overflows:
+                raise summary.llm.ContextWindowExceededError(
+                    "ollama", sent=70000, processed=65536
+                )
+            # The model links a token it was shown (the judgment, D2) and
+            # tries the filing's old token too (D3), which must not resolve.
+            return (
+                "The court [denied the petitions](doc:D2). Respondents "
+                "[filed their response](doc:D3) on November 18, 2026.",
+                "fake/model",
+            )
+
+        monkeypatch.setattr(summary.llm, "generate_docket_summary", _fake)
+        return calls
+
+    def test_filings_that_overflow_the_context_window_are_dropped_and_retried(
+        self, store, patch_pdf, monkeypatch, caplog
+    ):
+        # Up to three 12,000-character filings can tip a local model over its
+        # window; the docket summarized fine before they existed, so it must
+        # not turn into the context-exceeded refusal.
+        import logging
+
+        calls = self._overflow_with_filings(store, patch_pdf, monkeypatch)
+        with caplog.at_level(logging.INFO, logger="case_calendar.summary"):
+            out = summarize_docket(
+                cl=_FakeCourtListener({}),
+                store=store,
+                case=self._case(),
+                docket_id=self.DKT,
+            )
+        assert out is not None
+        assert out["summary"] != summary.llm.SUMMARY_CONTEXT_EXCEEDED
+        assert len(calls) == 2
+        first, retry = calls
+        assert [d["entry_id"] for d in first["filing_documents"]] == [486117661]
+        # The retry carries no filing section and no filing tokens...
+        assert retry["filing_documents"] == []
+        (dl,) = [d for d in retry["deadlines"] if d["deadline_key"] == _CADC_KEY]
+        assert "filing_refs" not in dl
+        assert dl["filed_on"] == "2026-11-18"  # ...but keeps the filing date.
+        prompt = summary.llm._build_summary_user_message(
+            case_name=retry["case_name"],
+            aggregation_note=retry["aggregation_note"],
+            docket=retry["docket"],
+            primary_documents=retry["primary_documents"],
+            disposition_documents=retry["disposition_documents"],
+            hearings=retry["hearings"],
+            deadlines=retry["deadlines"],
+            filing_documents=retry["filing_documents"],
+            primary_char_budget=100,
+            disposition_char_budget=100,
+        )
+        assert "FILINGS THAT MET A DEADLINE" not in prompt
+        assert "filing=[" not in prompt
+        assert "filed_on=2026-11-18" in prompt
+        # The stored summary links nothing to the filing, and its sources
+        # are exactly what the retry was given.
+        persisted = must(store.get_docket_summary("anthropic-v-dow", "26-1049", "cadc"))
+        assert _CADC_RESPONSE_PATH not in persisted["summary"]
+        assert "filed their response on November 18, 2026" in persisted["summary"]
+        assert "recap/judgment.pdf" in persisted["summary"]
+        assert 486117661 not in persisted["source_entry_ids"]
+        assert any("retrying once without them" in r.message for r in caplog.records)
+
+    def test_retry_that_still_overflows_stores_the_refusal(
+        self, store, patch_pdf, monkeypatch
+    ):
+        calls = self._overflow_with_filings(
+            store, patch_pdf, monkeypatch, retry_overflows=True
+        )
+        out = summarize_docket(
+            cl=_FakeCourtListener({}),
+            store=store,
+            case=self._case(),
+            docket_id=self.DKT,
+        )
+        assert out is not None
+        assert out["summary"] == summary.llm.SUMMARY_CONTEXT_EXCEEDED
+        assert out["model"] == "n/a (context window exceeded)"
+        assert len(calls) == 2
+
+    def test_overflow_without_filings_is_not_retried(
+        self, store, patch_pdf, monkeypatch
+    ):
+        # No filing documents: nothing optional to drop, so the refusal is
+        # stored after the single attempt, exactly as before.
+        self._seed_cadc(store, patch_pdf)  # met row, but nothing recorded
+        store.conn.execute(
+            "UPDATE deadlines SET filed_entry_ids='[]', filed_for_due_at_utc=NULL"
+        )
+        calls: list[dict[str, Any]] = []
+
+        def _boom(**kwargs):
+            calls.append(kwargs)
+            raise summary.llm.ContextWindowExceededError("ollama", sent=1, processed=1)
+
+        monkeypatch.setattr(summary.llm, "generate_docket_summary", _boom)
+        out = summarize_docket(
+            cl=_FakeCourtListener({}),
+            store=store,
+            case=self._case(),
+            docket_id=self.DKT,
+        )
+        assert out is not None
+        assert out["summary"] == summary.llm.SUMMARY_CONTEXT_EXCEEDED
+        assert len(calls) == 1 and calls[0]["filing_documents"] == []
+
+    def _setting_order_after_filing(self, store, filed_entry_ids):
+        _seed_criminal_docket(store)
+        _store_entry(store, 1, 1, "ORDER setting a response deadline", "2026-01-10")
+        _store_entry(
+            store, 1, 2, "RESPONSE in Opposition by USA as to Doe", "2026-01-05"
+        )
+        return _met_deadline(
+            store,
+            "c",
+            "govt-response",
+            due="2026-01-20T21:00:00+00:00",
+            tz="America/New_York",
+            docket_id=1,
+            sources=[1, 2],
+            filed_entry_ids=filed_entry_ids,
+        )
+
+    def test_recorded_filing_dated_before_the_deadline_was_set_is_ignored(self, store):
+        # The summary's own "before the deadline was set" check, on a
+        # RECORDED filing (no backfill involved): the setting order (the
+        # first source, 01-10) post-dates the filing (01-05).
+        row = self._setting_order_after_filing(store, [2])
+        assert row["filed_entry_ids"] == [2]
+        rows, entries = summary._deadline_filings(store, [row], [1], [])
+        assert entries == [] and "filed_on" not in rows[0]
+
+    def test_first_source_that_is_itself_a_recorded_filing_sets_no_date(self, store):
+        # When the first source is one of the recorded filings it isn't a
+        # setting order, so it mustn't reject an earlier co-filing. Without
+        # the exception, entry 2 (01-03) would be dropped for predating
+        # entry 1 (01-05).
+        _seed_criminal_docket(store)
+        _store_entry(store, 1, 1, "RESPONSE by USA as to Doe", "2026-01-05")
+        _store_entry(store, 1, 2, "RESPONSE by Defendant Doe", "2026-01-03")
+        row = _met_deadline(
+            store,
+            "c",
+            "joint-responses",
+            due="2026-01-06T21:00:00+00:00",
+            tz="America/New_York",
+            docket_id=1,
+            sources=[1, 2],
+            filed_entry_ids=[1, 2],
+        )
+        _, entries = summary._deadline_filings(store, [row], [1], [])
+        assert sorted(e["id"] for e in entries) == [1, 2]
+
     def test_filing_text_joins_citation_corpus_only_when_stored_text_empty(
         self, store, patch_pdf, monkeypatch
     ):

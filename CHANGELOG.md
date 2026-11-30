@@ -44,13 +44,19 @@ adheres to [Semantic Versioning][semver].
   script's dry run — adds two columns and writes the one-time filing values
   into every deadline row** (copy the `.sqlite` file together with its
   `-wal` and `-shm` files, or run `PRAGMA wal_checkpoint(TRUNCATE)` first).
+  **Stop the `serve` service before the new version first opens the
+  store**: an old `serve` still running alongside can insert deadline rows
+  after the upgrade that the new version's next open would then have to
+  guess a filing for. If the extra filing documents push a summary prompt
+  past a local model's context window, the summary is regenerated once
+  without them instead of showing the context-window refusal.
   A deadline row whose stored values the upgrade can't use gets no filing
   instead of stopping the upgrade, with a warning in the log when reading
   the row fails outright (including text SQLite can't decode). A failure
   while writing the results stops the upgrade, which is rolled back and
-  retried on the next open.
-  Run `case-calendar summarize --force` afterwards: the filings credited at
-  upgrade change what existing summaries can say.
+  retried on the next open. Run `case-calendar summarize --force`
+  afterwards: the filings credited at upgrade change what existing
+  summaries can say.
 - **Two reconcile tests no longer depend on today's date.** The
   `TestReconcilePendingDocuments` tests compared a "last checked" time
   stamped from the real clock with a fixed 2027-01-01 run, so they started

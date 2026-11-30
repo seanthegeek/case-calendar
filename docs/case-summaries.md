@@ -114,6 +114,10 @@ the model, for each met deadline that isn't `minor`:
   available yet doesn't take one of those places. Its text comes through the
   same chain as every other document: CourtListener's `plain_text` when it
   has one, otherwise we extract the PDF text ourselves (OCR included).
+  If adding these documents pushes the prompt past the model's context
+  window (a local model with a small window, say), the summary is
+  generated again without them, keeping the filing dates, rather than
+  replaced by the "too large" refusal.
 
 A filing docketed up to a week after its due date still reaches the model as
 a link target, but without a date, because the docketing date can trail the

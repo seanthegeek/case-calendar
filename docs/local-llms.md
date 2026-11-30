@@ -355,8 +355,11 @@ refusal, not preventing silent corruption.
 summaries — it [recommends at least 64K](https://docs.ollama.com/context-length)
 for large-context work — so you have to raise it. 128K comfortably covers
 Case Calendar's summary prompts — the per-document char budgets bound how large
-one gets — and the context-overflow guard cleanly refuses anything that still
-wouldn't fit, so there's no downside to using the model's full window.
+one gets, including up to three 12,000-character filings that met a deadline
+— and if the filings tip a prompt over the window, the summary is generated
+again without them before anything is refused. The context-overflow guard
+cleanly refuses anything that still wouldn't fit, so there's no downside to
+using the model's full window.
 
 There are three places to set it; any one works:
 

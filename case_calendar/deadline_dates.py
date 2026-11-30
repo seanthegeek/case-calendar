@@ -39,6 +39,10 @@ def due_local_date(deadline: dict[str, Any]) -> Optional[str]:
         tz = ZoneInfo(deadline.get("timezone") or "UTC")
     except (ValueError, KeyError):
         tz = ZoneInfo("UTC")
+    except OSError:
+        # ZoneInfo looks the name up as a file path, so an over-long
+        # timezone string raises "File name too long": read as no date.
+        return None
     try:
         return dt.astimezone(tz).date().isoformat()
     except OverflowError:

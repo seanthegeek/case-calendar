@@ -669,3 +669,51 @@ def test_a_file_that_is_not_a_database_fails_without_leaking(tmp_path, recwarn):
     opened.clear()
     gc.collect()
     assert not [w for w in recwarn if issubclass(w.category, ResourceWarning)]
+
+
+def test_backfill_rejects_a_guess_dated_before_the_deadline_was_set(tmp_path):
+    # The backfill's own check, read from the column it writes: the last
+    # source (01-05) predates the first source, the setting order (01-10).
+    path = tmp_path / "s.sqlite"
+    s = Store(path)
+    s.upsert_docket_meta(
+        1,
+        {
+            "docket_number": "1:25-cr-1",
+            "court_id": "dcd",
+            "case_name": "United States v. Vong",
+        },
+    )
+    for eid, desc, date in (
+        (1, "ORDER setting a response deadline", "2026-01-10"),
+        (2, "RESPONSE in Opposition by USA as to Minh Vong", "2026-01-05"),
+    ):
+        s.mark_entry(
+            1,
+            eid,
+            f"{date}T00:00:00+00:00",
+            f"fp{eid}",
+            date_filed=date,
+            entry_number=eid,
+            description=desc,
+        )
+    s.upsert_deadline(
+        {
+            "case_id": "c",
+            "deadline_key": "govt-response",
+            "title": "Government's response",
+            "due_at_utc": "2026-01-20T21:00:00+00:00",
+            "timezone": "America/New_York",
+            "status": "met",
+            "significance": "major",
+            "docket_id": 1,
+            "source_entry_ids": [1, 2],
+        }
+    )
+    s.conn.execute(
+        "UPDATE deadlines SET filed_entry_ids=NULL, filed_for_due_at_utc=NULL"
+    )
+    s.conn.commit()
+    s.close()
+    Store(path).close()
+    assert _values(path)["govt-response"] == ([], None)

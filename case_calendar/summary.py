@@ -1512,8 +1512,13 @@ def _deadline_filings(
         sources = d.get("source_entry_ids") or []
         first = by_id.get(sources[0]) if sources else None
         ids = wanted[id(d)]
+        # The first source entry is normally the order that set the
+        # deadline; a filing dated before it can't have met it. When the
+        # first source is itself one of the recorded filings, it isn't a
+        # setting order and gives no such date, so nothing is rejected on
+        # that ground (otherwise an earlier co-filing would be dropped).
         set_on = None
-        if first is not None and (not ids or first["id"] not in ids):
+        if first is not None and first["id"] not in ids:
             set_on = (first.get("date_filed") or "")[:10] or None
         found: dict[tuple, tuple[dict[str, Any], str]] = {}
         for eid in ids:
@@ -3571,25 +3576,6 @@ def summarize_docket(
             sealing_advisory.get("available_post_seal_entries"),
         )
 
-    # Corpus the guards ground claims against — everything the LLM was given
-    # and may legitimately cite: the document text PLUS operator-supplied
-    # trusted metadata (the aggregation note and any extra_documents operator
-    # notes). Without the metadata, a date or amount an operator puts in a
-    # note — e.g. a sentencing date conveyed via aggregation_note for an
-    # appeal docket whose own record holds no judgment (the us-v-gholinejad
-    # case) — would be falsely flagged as ungrounded. A custody/flight claim
-    # or a date/amount is allowed only if it appears somewhere in here.
-    grounding_parts: list[Optional[str]] = [
-        d.get("text")
-        for d in primary_documents
-        + disposition_documents
-        + (extra_documents or [])
-        + filing_documents
-    ]
-    grounding_parts += [d.get("operator_note") for d in (extra_documents or [])]
-    grounding_parts.append(aggregation_note)
-    source_text = "\n".join(p for p in grounding_parts if p)
-
     # When a granted restitution order is present but its amount didn't
     # extract (hand-filled / garbled OCR), tell the LLM to omit ALL specific
     # monetary figures and say "ordered to pay restitution" — otherwise the
@@ -3605,43 +3591,78 @@ def summarize_docket(
             court_id,
         )
 
-    # Stamp each document with a citation token (D1, D2, ...) and build the
-    # ref->url map. The LLM cites documents by token in the prose; we resolve
-    # the tokens to URLs right after generation. Assigning here keeps the
-    # prompt rendering and the resolution in lockstep on which token is which
-    # document.
-    # Filings go LAST so adding them never renumbers the tokens of the
-    # primary / disposition / extra documents.
-    link_map = _assign_document_refs(
-        primary_documents, disposition_documents, extra_documents, filing_documents
-    )
-    for d in deadlines:
-        refs = [
-            doc["ref"]
-            for doc in filing_documents
-            if d.get("deadline_key") in doc.get("deadline_keys", [])
+    def _summary_inputs(
+        filings: list[dict[str, Any]],
+    ) -> tuple[dict[str, Optional[str]], list[dict[str, Any]], str, str]:
+        """Everything the generation call and its guards derive from the
+        document set — the link map, the deadline rows the prompt shows, the
+        grounding text, and the citation corpus — built for one choice of
+        filing documents, so a retry without the filings can't leave any of
+        them describing documents the model wasn't given."""
+        # Corpus the guards ground claims against — everything the LLM was
+        # given and may legitimately cite: the document text PLUS
+        # operator-supplied trusted metadata (the aggregation note and any
+        # extra_documents operator notes). Without the metadata, a date or
+        # amount an operator puts in a note — e.g. a sentencing date
+        # conveyed via aggregation_note for an appeal docket whose own
+        # record holds no judgment (the us-v-gholinejad case) — would be
+        # falsely flagged as ungrounded. A custody/flight claim or a
+        # date/amount is allowed only if it appears somewhere in here.
+        grounding_parts: list[Optional[str]] = [
+            d.get("text")
+            for d in primary_documents
+            + disposition_documents
+            + (extra_documents or [])
+            + filings
         ]
-        if refs:
-            d["filing_refs"] = refs
+        grounding_parts += [d.get("operator_note") for d in (extra_documents or [])]
+        grounding_parts.append(aggregation_note)
+        source_text = "\n".join(p for p in grounding_parts if p)
 
-    # Every stored filing on the case — the evidence the citation guard counts
-    # over (see _case_citation_corpus for why it's wider than source_text).
-    # A filing's text joins only when its STORED plain_text was empty (we
-    # extracted the PDF text ourselves); otherwise the corpus already holds
-    # it and adding it again would double-count its citations.
-    citation_text = _case_citation_corpus(
-        store,
-        [*case.dockets, *group_docket_ids],
-        extra_documents,
-        extra_texts=[
-            d.get("text") or ""
-            for d in filing_documents
-            if d.get("stored_plain_text_empty")
-        ],
-    )
+        # Stamp each document with a citation token (D1, D2, ...) and build
+        # the ref->url map. The LLM cites documents by token in the prose;
+        # we resolve the tokens to URLs right after generation. Filings go
+        # LAST so adding them never renumbers the tokens of the primary /
+        # disposition / extra documents.
+        link_map = _assign_document_refs(
+            primary_documents, disposition_documents, extra_documents, filings
+        )
+        # Copies of the deadline rows carrying this document set's filing
+        # tokens (filed_on is kept either way: a date costs no context).
+        prompt_deadlines: list[dict[str, Any]] = []
+        for d in deadlines:
+            row = {k: v for k, v in d.items() if k != "filing_refs"}
+            refs = [
+                doc["ref"]
+                for doc in filings
+                if d.get("deadline_key") in doc.get("deadline_keys", [])
+            ]
+            if refs:
+                row["filing_refs"] = refs
+            prompt_deadlines.append(row)
 
-    try:
-        summary_text, model_id = _generate_guarded_summary(
+        # Every stored filing on the case — the evidence the citation guard
+        # counts over (see _case_citation_corpus for why it's wider than
+        # source_text). A filing's text joins only when its STORED
+        # plain_text was empty (we extracted the PDF text ourselves);
+        # otherwise the corpus already holds it.
+        citation_text = _case_citation_corpus(
+            store,
+            [*case.dockets, *group_docket_ids],
+            extra_documents,
+            extra_texts=[
+                d.get("text") or "" for d in filings if d.get("stored_plain_text_empty")
+            ],
+        )
+        return link_map, prompt_deadlines, source_text, citation_text
+
+    def _generate(
+        filings: list[dict[str, Any]],
+    ) -> tuple[str, str, dict[str, Optional[str]]]:
+        link_map, prompt_deadlines, source_text, citation_text = _summary_inputs(
+            filings
+        )
+        text, model_used = _generate_guarded_summary(
             source_text=source_text,
             docket_id=docket_id,
             citation_text=citation_text,
@@ -3651,14 +3672,39 @@ def summarize_docket(
             primary_documents=primary_documents,
             disposition_documents=disposition_documents,
             extra_documents=extra_documents,
-            filing_documents=filing_documents,
+            filing_documents=filings,
             hearings=hearings,
-            deadlines=deadlines,
+            deadlines=prompt_deadlines,
             sealing_advisory=sealing_advisory,
             restitution_unreadable=restitution_unreadable,
             provider=provider,
             model=model,
         )
+        return text, model_used, link_map
+
+    used_filings = filing_documents
+    link_map: dict[str, Optional[str]] = {}
+    try:
+        try:
+            summary_text, model_id, link_map = _generate(filing_documents)
+        except llm.ContextWindowExceededError as exc:
+            if not filing_documents:
+                raise
+            # The filings that met a deadline are optional context (up to
+            # three documents of FILING_CHAR_BUDGET characters each). If
+            # they tip a docket that used to fit over the model's context
+            # window, summarize without them rather than refuse: the
+            # deadline rows keep their filed_on, only the filing documents
+            # and their link tokens go.
+            log.info(
+                "summary: docket %s — prompt with %d filing document(s) "
+                "exceeds the context window (%s); retrying once without them",
+                docket_id,
+                len(filing_documents),
+                exc,
+            )
+            used_filings = []
+            summary_text, model_id, link_map = _generate([])
     except llm.ContextWindowExceededError as exc:
         # The assembled prompt was too large for the model's / configured
         # context window. Don't publish a summary built from a silently
@@ -3706,7 +3752,7 @@ def summarize_docket(
 
     source_ids = [
         d["entry_id"]
-        for d in primary_documents + disposition_documents + filing_documents
+        for d in primary_documents + disposition_documents + used_filings
         if d.get("entry_id")
     ]
     store.upsert_case_summary(

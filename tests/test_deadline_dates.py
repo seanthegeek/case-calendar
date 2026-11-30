@@ -33,3 +33,18 @@ class TestDueLocalDateOutOfRange:
             )
             == "2026-11-18"
         )
+
+
+class TestDueLocalDateUnreadableTimezone:
+    def test_over_long_timezone_reads_as_no_date(self):
+        from case_calendar.deadline_dates import due_local_date
+
+        assert (
+            due_local_date(
+                {
+                    "due_at_utc": "2026-11-18T21:00:00+00:00",
+                    "timezone": "America/" + "x" * 300,
+                }
+            )
+            is None
+        )
