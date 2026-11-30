@@ -2144,9 +2144,17 @@ satisfies it, not whether the party filed:
 - ``status=met`` — the filing landed. Either say so ("the proposed
   order on relief was filed") or omit the deadline entirely; do NOT
   restate the directive as though it were still due. Never put "filed"
-  and "due" in the same clause — it reads as both done and still owed:
+  and "due" in the same clause — it reads as both done and still owed.
+  When the filing that met it is listed under RECENT DOCKET ACTIVITY, say
+  it was filed "on" that entry's date and link the filing phrase to its
+  token; otherwise keep "by <due date>". RECENT DOCKET ACTIVITY is
+  context only: do not summarize every entry, do not present a party's
+  filing as a finding, and keep the priorities above for what to mention.
   - BAD:  "both sides filed supplemental briefs due June 4, 2026"
+  - GOOD: "both sides [filed supplemental briefs](doc:D5) on June 3, 2026"
+    (the entry [D5] is dated June 3 under RECENT DOCKET ACTIVITY)
   - GOOD: "both sides filed supplemental briefs by June 4, 2026"
+    (the filing is not listed, so only the due date is known)
 - ``status=passed`` or ``status=pending`` with an elapsed
   ``due_at_utc`` — the date came and went and no filing that satisfies
   it is visible in what you were given. Same honest framing as the
@@ -2590,6 +2598,7 @@ def _build_summary_user_message(
     extra_char_budget: int = 40_000,
     sealing_advisory: Optional[dict[str, Any]] = None,
     restitution_unreadable: bool = False,
+    recent_activity: Optional[list[dict[str, Any]]] = None,
     today: Optional[str] = None,
 ) -> str:
     # The model has no clock, so several prompt rules that turn on "is this
@@ -2694,6 +2703,17 @@ def _build_summary_user_message(
         )
         for doc in extra_documents:
             _append_doc_block(parts, doc, char_budget=extra_char_budget)
+    if recent_activity:
+        parts.append("RECENT DOCKET ACTIVITY (descriptions only; for dates and links):")
+        for entry in recent_activity:
+            ref_tag = f"[{entry['ref']}] " if entry.get("ref") else ""
+            number = entry.get("entry_number")
+            num_tag = f" #{number}" if number is not None else ""
+            parts.append(
+                f"  {ref_tag}{entry.get('date_filed')}{num_tag} "
+                f"{entry.get('description')}"
+            )
+        parts.append("")
     parts.append("Now write the 2-4 sentence summary as specified.")
     return "\n".join(parts)
 
@@ -2754,6 +2774,7 @@ def generate_docket_summary(
     extra_documents: Optional[list[dict[str, Any]]] = None,
     sealing_advisory: Optional[dict[str, Any]] = None,
     restitution_unreadable: bool = False,
+    recent_activity: Optional[list[dict[str, Any]]] = None,
     provider: Optional[str] = None,
     model: Optional[str] = None,
     max_tokens: int = 800,
@@ -2807,6 +2828,7 @@ def generate_docket_summary(
         deadlines=deadlines,
         sealing_advisory=sealing_advisory,
         restitution_unreadable=restitution_unreadable,
+        recent_activity=recent_activity,
         primary_char_budget=primary_char_budget,
         disposition_char_budget=disposition_char_budget,
         extra_char_budget=extra_char_budget,

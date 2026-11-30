@@ -1327,6 +1327,75 @@ def _entry_document_url(entry: dict[str, Any]) -> Optional[str]:
     return None
 
 
+# Most recent docket entries shown to the summary model as descriptions only.
+RECENT_ACTIVITY_MAX_ENTRIES = 15
+RECENT_ACTIVITY_DESCRIPTION_CHARS = 300
+
+
+def find_recent_activity(
+    store: Store,
+    group_docket_ids: list[int],
+    *,
+    primary: list[dict[str, Any]],
+    dispositions: list[dict[str, Any]],
+    primary_documents: list[dict[str, Any]],
+    disposition_documents: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Stored entries filed after the newest document the summary model reads.
+
+    The summary model reads the text of primary and disposition documents
+    only, so a later filing (a response brief, a motion) reaches it just as a
+    deadline row with no filing date. This returns those later entries as
+    description-only records (no PDF text) so the model can state when a
+    filing was made and link to it. Verbatim from D.C. Cir. 26-1049: the
+    respondents' response (entry 486117661) was filed on 2026-11-18, but the
+    summary said it was filed "by November 18, 2026".
+
+    The cutoff is the newest disposition document handed to the model, else
+    the newest primary document; with neither, nothing is returned. Entries
+    already in the primary or disposition sets, entries with no description,
+    and entries with no filing date are skipped. Copies of one entry across
+    sibling CourtListener dockets are kept once (freshest docket first, like
+    :func:`find_primary_documents_for_group`). The newest
+    :data:`RECENT_ACTIVITY_MAX_ENTRIES` are returned, oldest first.
+    """
+    anchor = disposition_documents or primary_documents
+    cutoff = max((d.get("date_filed") or "" for d in anchor), default="")
+    if not cutoff:
+        return []
+    excluded_ids = {
+        d.get("entry_id") for d in primary_documents + disposition_documents
+    }
+    excluded_keys = {_logical_entry_dedup_key(e) for e in primary + dispositions}
+    by_key: dict[tuple, dict[str, Any]] = {}
+    for did in group_docket_ids:
+        for entry in store.get_entries_with_body(did):
+            date = entry.get("date_filed") or ""
+            description = " ".join((entry.get("description") or "").split())
+            if (
+                date <= cutoff
+                or not description
+                or entry.get("id") in excluded_ids
+                or _logical_entry_dedup_key(entry) in excluded_keys
+            ):
+                continue
+            by_key.setdefault(
+                _logical_entry_dedup_key(entry),
+                {
+                    "entry_id": entry.get("id"),
+                    "entry_number": entry.get("entry_number"),
+                    "description": description[:RECENT_ACTIVITY_DESCRIPTION_CHARS],
+                    "date_filed": date,
+                    "url": _entry_document_url(entry),
+                },
+            )
+    newest = sorted(
+        by_key.values(),
+        key=lambda e: (e["date_filed"], e["entry_number"] or 0),
+    )[-RECENT_ACTIVITY_MAX_ENTRIES:]
+    return newest
+
+
 def _attach_text(
     entries: Iterable[dict[str, Any]],
     *,
@@ -1795,7 +1864,12 @@ def _grounding_dates(gen_kwargs: dict[str, Any]) -> set[str]:
         d = dl.get("due_at_utc")
         if d:
             dates.add(str(d)[:10])
-    for key in ("primary_documents", "disposition_documents", "extra_documents"):
+    for key in (
+        "primary_documents",
+        "disposition_documents",
+        "extra_documents",
+        "recent_activity",
+    ):
         for doc in gen_kwargs.get(key) or []:
             d = doc.get("date_filed")
             if d:
@@ -3271,6 +3345,15 @@ def summarize_docket(
             "source_entry_ids": source_ids,
         }
 
+    recent_activity = find_recent_activity(
+        store,
+        group_docket_ids,
+        primary=primary,
+        dispositions=dispositions,
+        primary_documents=primary_documents,
+        disposition_documents=disposition_documents,
+    )
+
     hearings = _hearings_for_group(store, case.case_id, group_docket_ids)
     deadlines = _deadlines_for_group(store, case.case_id, group_docket_ids)
 
@@ -3308,6 +3391,7 @@ def summarize_docket(
     ]
     grounding_parts += [d.get("operator_note") for d in (extra_documents or [])]
     grounding_parts.append(aggregation_note)
+    grounding_parts += [d.get("description") for d in recent_activity]
     source_text = "\n".join(p for p in grounding_parts if p)
 
     # When a granted restitution order is present but its amount didn't
@@ -3331,7 +3415,7 @@ def summarize_docket(
     # prompt rendering and the resolution in lockstep on which token is which
     # document.
     link_map = _assign_document_refs(
-        primary_documents, disposition_documents, extra_documents
+        primary_documents, disposition_documents, extra_documents, recent_activity
     )
 
     # Every stored filing on the case — the evidence the citation guard counts
@@ -3351,6 +3435,7 @@ def summarize_docket(
             primary_documents=primary_documents,
             disposition_documents=disposition_documents,
             extra_documents=extra_documents,
+            recent_activity=recent_activity,
             hearings=hearings,
             deadlines=deadlines,
             sealing_advisory=sealing_advisory,

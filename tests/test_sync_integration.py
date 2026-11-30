@@ -6634,9 +6634,21 @@ class TestReconcilePendingDocuments:
             ],
         }
 
+    # The store stamps processed_at ("last checked") from its own clock, and
+    # the backoff compares it with the run's ``now``. Both are pinned so the
+    # tests don't depend on today's date: with the real clock, an entry filed
+    # 2026-09-25 and first stored "today" waits as long as it has been since
+    # filing, which outgrew the fixed 2027-01-01 run in mid-November 2026.
+    STORED_AT = "2026-09-26T12:00:00+00:00"  # first stored 36h after filing
+    RUN_AT = datetime(2027, 1, 1, tzinfo=timezone.utc)  # long past the backoff
+
+    def _freeze_store_clock(self, monkeypatch, iso):
+        monkeypatch.setattr(store_mod, "_now", lambda: iso)
+
     def _seed(self, store, case, monkeypatch):
         # One sync stores the opinion entry (unavailable) and caches the
         # docket meta; then a summary row exists and is fresh.
+        self._freeze_store_clock(monkeypatch, self.STORED_AT)
         make_llm_stub(monkeypatch, by_entry={})
         cl = FakeCourtListener(
             dockets={100: _docket()},
@@ -6658,6 +6670,7 @@ class TestReconcilePendingDocuments:
         self, store, case, monkeypatch
     ):
         self._seed(store, case, monkeypatch)
+        self._freeze_store_clock(monkeypatch, self.RUN_AT.isoformat())
         cl = FakeCourtListener(
             dockets={100: _docket()}, entry_by_id={77: self._entry(available=True)}
         )
@@ -6665,7 +6678,7 @@ class TestReconcilePendingDocuments:
             case,
             filed_after="2026-10-01",
             document_filed_after="2026-07-01",
-            now=datetime(2027, 1, 1, tzinfo=timezone.utc),
+            now=self.RUN_AT,
         )
         assert stats["checked"] == 1
         assert [c for c in cl.calls if c[0] == "docket_entry"] == [("docket_entry", 77)]
@@ -6679,7 +6692,10 @@ class TestReconcilePendingDocuments:
         self._seed(store, case, monkeypatch)
         cl = FakeCourtListener(dockets={100: _docket()})
         stats = CaseSyncer(cl, store).reconcile_placeholders(
-            case, filed_after="2026-10-01", document_filed_after="2026-07-01"
+            case,
+            filed_after="2026-10-01",
+            document_filed_after="2026-07-01",
+            now=datetime(2026, 9, 26, 13, tzinfo=timezone.utc),  # an hour later
         )
         assert stats["checked"] == 0
         assert [c for c in cl.calls if c[0] == "docket_entry"] == []
@@ -6691,16 +6707,19 @@ class TestReconcilePendingDocuments:
             dockets={100: _docket()}, entry_by_id={77: self._entry(available=False)}
         )
         syncer = CaseSyncer(cl, store)
-        due = datetime(2027, 1, 1, tzinfo=timezone.utc)
+        self._freeze_store_clock(monkeypatch, self.RUN_AT.isoformat())
         stats = syncer.reconcile_placeholders(
-            case, filed_after="2026-10-01", document_filed_after="2026-07-01", now=due
+            case,
+            filed_after="2026-10-01",
+            document_filed_after="2026-07-01",
+            now=self.RUN_AT,
         )
         assert stats["checked"] == 1
         assert stats["entries_processed"] == 0
         _, after = self._stored_docs(store)
         assert after > before
         assert not store.is_summary_stale("us-v-x", "1:25-cr-00001-X", "mad")
-        # Checked just now (real clock), so a run at the same instant isn't due.
+        # Checked at RUN_AT, so a run at the same instant isn't due.
         stats = syncer.reconcile_placeholders(
             case,
             filed_after="2026-10-01",

@@ -12,6 +12,16 @@ adheres to [Semantic Versioning][semver].
 
 ### Fixed
 
+- **A summary now says when a filing was made, and links it.** The D.C.
+  Circuit summary for 26-1049 ended "respondents filed their response by
+  November 18, 2026" with no link, although the response was filed on
+  November 18. The summary model read only primary and disposition
+  documents, so it knew the response only as a met deadline with a due date.
+  It is now also shown the docket's recent activity: up to 15 stored entries
+  filed after the newest judgment or order it reads, as docket descriptions
+  only. It states the real filing date ("on November 18, 2026") and links
+  the filing, and those dates pass the date-grounding check. No schema
+  change.
 - **A one-word link after "and" now takes the words that follow it.** The
   link-widening backstop never pulls a conjunction into a link, so a
   summary that read "convicted at trial and [sentenced] to 200 months" (the
