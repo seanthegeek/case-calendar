@@ -1516,13 +1516,15 @@ def _filing_timing(
 
 
 def _legacy_filing_candidate(deadline: dict[str, Any]) -> Optional[int]:
-    """The entry id a row with nothing recorded (``filed_entry_ids`` NULL —
-    every row written before the column existed) most likely met it by: its
-    LAST source entry, which the extractor appended when it marked the row
-    filed. Only a row with at least two source entries qualifies — a lone
-    source is the entry that created the row, which cannot also be the
-    filing that met it. The caller still applies the court-issued and date
-    checks (:func:`_is_court_issued`, :func:`_filing_timing`)."""
+    """The entry id a row that PREDATES the ``filed_entry_ids`` column (NULL
+    — only rows written before the column existed; every newer row starts at
+    ``[]``) most likely met it by: its LAST source entry, which the
+    extractor appended when it marked the row filed. Only a row with at
+    least two source entries qualifies — a lone source is the entry that
+    created the row, which cannot also be the filing that met it. The caller
+    still applies the named-filer, party, and date checks
+    (:func:`_names_party_filer`, :func:`_legacy_filer_matches`,
+    :func:`_filing_timing`)."""
     sources = deadline.get("source_entry_ids") or []
     if len(sources) < 2:
         return None
@@ -1720,6 +1722,16 @@ def _filer_party(
     by_name = _side_from_names(filer, sides)
     if role == "gov" and not by_gov:
         return None, None  # "by USA" on a caption with no government side
+    # Government WORDS (not a leading role word like "by USA" / "by
+    # Plaintiff United States") can't be trusted when the other side has no
+    # name words to check them against: "Objection by Jinchao Wei to
+    # Government's Proposed Jury Instructions" on "United States v. Wei"
+    # (a 3-letter surname leaves side B's name set empty) would otherwise
+    # read as the government. The conflict can't be seen, so it's unknown.
+    if by_gov and role != "gov" and by_role is None:
+        other = "B" if by_gov == "A" else "A"
+        if not sides[other]:
+            return None, None
     found = {s for s in (by_role, by_gov, by_name) if s}
     if len(found) > 1:
         return None, None
@@ -1727,6 +1739,18 @@ def _filer_party(
     if role is None and by_gov:
         role = "gov"
     return role, side
+
+
+def _names_party_filer(entry: dict[str, Any], caption: Optional[str]) -> bool:
+    """True when the entry's "by" / "filed by" clause names a party —
+    something :func:`_filer_party` resolves to a role or a caption side. A
+    court order, minute entry, or clerk receipt names none, so this is the
+    positive test that keeps them from counting as a party's filing."""
+    sides = _caption_sides(caption)
+    if sides is None:
+        return False
+    role, side = _filer_party(entry, sides)
+    return role is not None or side is not None
 
 
 def _is_amicus_filing(entry: dict[str, Any]) -> bool:
@@ -1826,11 +1850,16 @@ def _deadline_filings(
       ``exclude_entry_ids`` (already a primary or disposition document) are
       skipped.
 
-    Which entry met a row: the recorded ``filed_entry_ids`` when present,
-    else :func:`_legacy_filing_candidate` when that entry is not
-    court-issued. Entries are looked up only on ``group_docket_ids``, and
-    sibling-docket copies of the same filing collapse to one
-    (:func:`_logical_entry_dedup_key`).
+    Which entry met a row: the recorded ``filed_entry_ids`` (a list; ``[]``
+    means none was recorded and nothing is guessed), else — only for a row
+    that predates the column (NULL) — :func:`_legacy_filing_candidate`.
+    Every filing, recorded or guessed, must name a party as its filer
+    (:func:`_names_party_filer`, which court orders and minute entries
+    fail), must not be court-issued (:func:`_is_court_issued`), and if it is
+    an amicus brief must meet an amicus deadline. A guessed filing must also
+    come from the party the deadline calls on (:func:`_legacy_filer_matches`).
+    Entries are looked up only on ``group_docket_ids``, and sibling-docket
+    copies of the same filing collapse to one (:func:`_logical_entry_dedup_key`).
     """
     group_ids = list(group_docket_ids)
     rows = [dict(d) for d in deadlines]
@@ -1889,18 +1918,27 @@ def _deadline_filings(
             entry = by_id.get(eid)
             if entry is None:
                 continue
-            # Recorded or guessed, a court order is not a party's filing, and
-            # an amicus brief only meets an amicus deadline: the extractor's
-            # own MARK_FILED has landed on a minute order granting the
-            # motion (the us-v-ashtor shape). The party check applies to the
-            # GUESSED filing only — a recorded one was chosen by a model that
-            # read the entry, and most deadline keys name no party at all.
-            if _is_court_issued(entry) or (
-                _is_amicus_filing(entry) and not _is_amicus_deadline(d)
+            # Recorded or guessed, a filing must NAME a party as its filer
+            # ("... by USA", "filed by Anthropic PBC") — the extractor's own
+            # MARK_FILED has landed on a minute order granting the motion
+            # (the us-v-ashtor shape). Court orders, minute entries, and
+            # clerk receipts name no party filer ("held before Judge ...",
+            # "Signed by District Judge ..."), so they fail without anyone
+            # having to list their many head forms. ``_is_court_issued``
+            # stays as a second, free check: none of the store's accepted
+            # filings trips it. An amicus brief only meets an amicus
+            # deadline. The party MATCH applies to the guessed filing only —
+            # a recorded one was chosen by a model that read the entry, and
+            # most deadline keys name no party at all.
+            caption = _caption_for(store, d, entry)
+            if (
+                not _names_party_filer(entry, caption)
+                or _is_court_issued(entry)
+                or (_is_amicus_filing(entry) and not _is_amicus_deadline(d))
             ):
                 continue
             if d["deadline_key"] in legacy_keys and not _legacy_filer_matches(
-                d, entry, _caption_for(store, d, entry)
+                d, entry, caption
             ):
                 continue
             timing = _filing_timing(d, entry, set_on)

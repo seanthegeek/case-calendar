@@ -6152,9 +6152,25 @@ def _met_deadline(store, case_id, key, *, due, tz, docket_id, sources, **over):
         "deadline_type": "response",
         "docket_id": docket_id,
         "source_entry_ids": sources,
+        # A row from before the column existed unless the test records one.
+        "filed_entry_ids": None,
     }
     row.update(over)
     store.upsert_deadline(row)
+    # Filings must name a party filer, judged against the docket caption;
+    # give an uncaptioned test docket a criminal caption.
+    if docket_id is not None:
+        meta = store.get_docket_meta(docket_id) or {}
+        if not meta.get("case_name"):
+            store.upsert_docket_meta(
+                docket_id,
+                {
+                    "docket_number": meta.get("docket_number") or "x",
+                    "court_id": meta.get("court_id") or "dcd",
+                    "case_name": "United States v. Doe",
+                    "absolute_url": meta.get("absolute_url"),
+                },
+            )
     return must(store.get_deadline(case_id, key))
 
 
@@ -6623,7 +6639,7 @@ class TestDeadlineFilings:
     def test_recorded_filing_skips_the_party_check(self, store):
         store.upsert_docket_meta(1, {"docket_number": "x", "court_id": "dcd"})
         _store_entry(store, 1, 1, "ORDER", "2026-01-01")
-        _store_entry(store, 1, 2, "Objection by Sohaib Akhter", "2026-01-05")
+        _store_entry(store, 1, 2, "Objection by Defendant John Doe", "2026-01-05")
         row = _met_deadline(
             store,
             "c",
@@ -6817,7 +6833,7 @@ class TestDeadlineFilings:
         for n, day in enumerate((10, 20, 30)):
             a, b = 10 + 2 * n, 11 + 2 * n
             for eid in (a, b):
-                _store_entry(store, 1, eid, f"BRIEF {eid}", f"2026-01-{day:02d}")
+                _store_entry(store, 1, eid, f"BRIEF {eid} by USA", f"2026-01-{day:02d}")
             rows.append(
                 _met_deadline(
                     store,
@@ -6846,7 +6862,7 @@ class TestDeadlineFilings:
         _store_entry(store, 1, 1, "ORDER", "2026-01-01")
         rows = []
         for day, eid in ((10, 10), (20, 20), (30, 30)):
-            _store_entry(store, 1, eid, f"BRIEF {eid}", f"2026-01-{day:02d}")
+            _store_entry(store, 1, eid, f"BRIEF {eid} by USA", f"2026-01-{day:02d}")
             rows.append(
                 _met_deadline(
                     store,
@@ -6869,8 +6885,8 @@ class TestDeadlineFilings:
     def test_filings_on_different_dates_get_no_filed_on(self, store):
         store.upsert_docket_meta(1, {"docket_number": "x", "court_id": "dcd"})
         _store_entry(store, 1, 1, "ORDER", "2026-06-01")
-        _store_entry(store, 1, 2, "PETITIONER SUPPLEMENTAL BRIEF", "2026-06-03")
-        _store_entry(store, 1, 3, "RESPONDENT SUPPLEMENTAL BRIEF", "2026-06-04")
+        _store_entry(store, 1, 2, "SUPPLEMENTAL BRIEF by USA", "2026-06-03")
+        _store_entry(store, 1, 3, "SUPPLEMENTAL BRIEF by Defendant", "2026-06-04")
         row = _met_deadline(
             store,
             "c",
@@ -7008,7 +7024,7 @@ class TestDeadlineFilings:
     def test_one_filing_meeting_two_deadlines_is_one_document(self, store, patch_pdf):
         store.upsert_docket_meta(1, {"docket_number": "x", "court_id": "dcd"})
         _store_entry(store, 1, 1, "ORDER", "2026-01-01")
-        _store_entry(store, 1, 2, "JOINT BRIEF", "2026-01-05", docs=[_rd(2002)])
+        _store_entry(store, 1, 2, "JOINT BRIEF by USA", "2026-01-05", docs=[_rd(2002)])
         rows = [
             _met_deadline(
                 store,
@@ -7369,4 +7385,143 @@ class TestPartyMatching:
         )
         assert (
             summary._caption_for(store, {"docket_id": None}, {"docket_id": 1}) is None
+        )
+
+
+# Verbatim heads from the store (review round 4) that the old court-issued
+# pattern list missed. None of them names a party as its filer.
+_UNNAMED_FILER_HEADS = [
+    (
+        "United States v. Martino",
+        "PAPERLESS Minute Order for proceedings held before Magistrate Judge "
+        "Ellen F. D'Angelo: Change of Plea Hearing as to Angelo Martino",
+    ),
+    (
+        "United States v. Doe",
+        "PAPERLESS Minute Entry for proceedings held before Judge Darrin P. "
+        "Gayles: Status Conference",
+    ),
+    (
+        "United States v. Ding",
+        "AMENDED Minute Entry for proceedings held before Judge Vince Chhabria: "
+        "Status Conference as to Linwei Ding held on 7/30/2025.",
+    ),
+    (
+        "United States v. Moucka",
+        "DETENTION ORDER PENDING TRIAL as to Connor Riley Moucka re 19 MOTION "
+        "for Detention by Hon. Michelle L. Peterson.",
+    ),
+    (
+        "Anthropic PBC v. United States Department of War",
+        "BRIEFING ORDER filed. No paper copies required",
+    ),
+    (
+        "United States v. Salazar",
+        "FINAL ORDER OF FORFEITURE granting 26 Motion for Forfeiture of Property "
+        "as to Jason Salazar (1). Signed by District Judge",
+    ),
+    (
+        "United States v. Zolotarjovs",
+        "CALENDAR ORDER as to Deniss Zolotarjovs: Please be aware that a Status "
+        "Conference is set",
+    ),
+]
+
+
+class TestFilingMustNameAPartyFiler:
+    """Recorded or guessed, a filing counts only when its "by" clause names
+    a party; court orders and minute entries name none."""
+
+    def _row(self, store, caption, desc, *, recorded):
+        store.upsert_docket_meta(
+            1, {"docket_number": "x", "court_id": "dcd", "case_name": caption}
+        )
+        _store_entry(store, 1, 1, "ORDER setting a deadline", "2026-01-01")
+        _store_entry(store, 1, 2, desc, "2026-01-05")
+        return _met_deadline(
+            store,
+            "c",
+            "govt-response",
+            due="2026-01-06T21:00:00+00:00",
+            tz="America/New_York",
+            docket_id=1,
+            sources=[1, 2],
+            filed_entry_ids=[2] if recorded else None,
+        )
+
+    @pytest.mark.parametrize("recorded", [True, False])
+    @pytest.mark.parametrize("caption,desc", _UNNAMED_FILER_HEADS)
+    def test_court_entries_are_never_the_filing(self, store, caption, desc, recorded):
+        row = self._row(store, caption, desc, recorded=recorded)
+        rows, entries = summary._deadline_filings(store, [row], [1], [])
+        assert entries == [] and "filed_on" not in rows[0]
+
+    @pytest.mark.parametrize("recorded", [True, False])
+    def test_a_named_party_filing_still_counts(self, store, recorded):
+        row = self._row(
+            store,
+            "United States v. Wei",
+            "RESPONSE in Opposition by USA as to Jinchao Wei re 70 MOTION",
+            recorded=recorded,
+        )
+        rows, entries = summary._deadline_filings(store, [row], [1], [])
+        assert [e["id"] for e in entries] == [2]
+        assert rows[0]["filed_on"] == "2026-01-05"
+
+    def test_names_party_filer_needs_a_caption(self):
+        assert not summary._names_party_filer({"description": "BRIEF by USA"}, None)
+
+
+class TestShortSurnameParty:
+    """Government WORDS in the filer text can't be trusted when the other
+    caption side has no name words to check against (surnames under four
+    letters): the filer is unknown."""
+
+    @pytest.mark.parametrize(
+        "caption,desc",
+        [
+            (
+                "United States v. Wei",
+                "Objection by Jinchao Wei to Government's Proposed Jury Instructions "
+                "(Smith, J) (Entered: 04/20/2026)",
+            ),
+            (
+                "United States v. Jin",
+                "RESPONSE by Sung Jin to United States' Motion in Limine",
+            ),
+            (
+                "United States v. Hwa",
+                "Objection by Hwa to Government's Sentencing Memorandum",
+            ),
+        ],
+    )
+    def test_defendant_filing_mentioning_the_government_is_unknown(self, caption, desc):
+        sides = must(summary._caption_sides(caption))
+        assert summary._filer_party({"description": desc}, sides) == (None, None)
+        assert not summary._legacy_filer_matches(
+            {
+                "deadline_key": "govt-jury-instructions-briefing",
+                "title": "Government's brief regarding jury instructions",
+            },
+            {"description": desc},
+            caption,
+        )
+
+    def test_leading_role_word_still_counts(self):
+        sides = must(summary._caption_sides("United States v. Wei"))
+        assert summary._filer_party(
+            {"description": "RESPONSE in Opposition by USA as to Jinchao Wei"}, sides
+        ) == ("gov", "A")
+        assert summary._filer_party(
+            {
+                "description": "STATUS REPORT filed by Plaintiff United States of America."
+            },
+            sides,
+        ) == ("plaintiff", "A")
+
+    def test_26_1049_respondents_still_accepted(self):
+        assert summary._legacy_filer_matches(
+            {"deadline_key": _CADC_KEY},
+            {"description": _CADC_RESPONSE},
+            "Anthropic PBC v. United States Department of War",
         )

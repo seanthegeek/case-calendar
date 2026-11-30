@@ -8031,7 +8031,7 @@ class TestDeadlineFiledEntryIds:
             CaseSyncer(cl, store).sync_case(case)
         d = must(store.get_deadline("us-v-x", "reply-mtd"))
         assert d["status"] == "met"
-        assert d["filed_entry_ids"] is None
+        assert d["filed_entry_ids"] == []  # "none recorded", never NULL
         assert d["source_entry_ids"] == [99]
         assert any(
             "MARK_FILED without a usable entry_id" in r.message for r in caplog.records
@@ -8274,6 +8274,11 @@ class TestDeadlineFilingReviewFixes:
             (55.0, None),
             ("5.9", None),
             ("-55", None),
+            ("²", None),  # superscript two: str.isdigit() says yes
+            ("٣", None),  # Arabic-Indic three: int() reads it as 3
+            ("１２", None),  # full-width digits: int() reads 12
+            ("5\n5", None),
+            (-55, None),  # parses, but no shown entry id is negative
             (True, None),
             ([55], None),
         ],
@@ -8281,7 +8286,7 @@ class TestDeadlineFilingReviewFixes:
     def test_verify_entry_id_must_be_a_real_integer(self, raw, expected):
         import json as _json
 
-        shown = [{"entry_id": 5}, {"entry_id": 55}]
+        shown = [{"entry_id": 5}, {"entry_id": 55}, {"entry_id": 3}, {"entry_id": 12}]
         out = CaseSyncer._verify_filed_entry_id(
             "c", {"deadline_key": "k"}, {"entry_id": raw}, shown
         )
@@ -8338,3 +8343,107 @@ class TestDeadlineFilingReviewFixes:
         brief["recap_documents"] = [{"id": 9, "is_available": False}]
         syncer.process_entry(case, 100, brief)
         assert store.is_summary_stale("us-v-x", *group) is True
+
+
+class TestFiledEntryIdsThreeStates:
+    """NULL = the row predates the column (the summary may guess its filing);
+    [] = no filing recorded; a list = recorded. Only pre-column rows are
+    ever guessed."""
+
+    KEY = "govt-response-to-motion"
+    ADD = {
+        "type": "ADD_DEADLINE",
+        "deadline_key": KEY,
+        "title": "Government's response",
+        "local_date": "2026-06-04",
+    }
+
+    @pytest.fixture
+    def case(self):
+        return CaseConfig(
+            case_id="us-v-x", name="United States v. X", dockets=[100], calendar="cyber"
+        )
+
+    def _run(self, store, case, monkeypatch, by_entry, entries):
+        make_llm_stub(monkeypatch, by_entry=by_entry)
+        syncer = CaseSyncer(FakeCourtListener(dockets={100: _docket()}), store)
+        for e in entries:
+            syncer.process_entry(case, 100, e)
+        return syncer
+
+    def test_new_row_met_without_an_id_is_not_guessed(self, store, case, monkeypatch):
+        # Created after the column existed, extended by a STIPULATION (its
+        # last source), then marked met by the end-of-sync check with no
+        # usable id. The stipulation must not be guessed as the filing.
+        resched = {
+            "type": "RESCHEDULE_DEADLINE",
+            "deadline_key": self.KEY,
+            "local_date": "2026-06-20",
+        }
+        syncer = self._run(
+            store,
+            case,
+            monkeypatch,
+            {1: [self.ADD], 2: [resched]},
+            [
+                _entry(1, "ORDER: response due by 6/4/2026", "2026-05-20"),
+                _entry(
+                    2,
+                    "STIPULATION to Extend Time to Respond to 12 MOTION to Dismiss "
+                    "by USA as to X (Smith, J)",
+                    "2026-06-02",
+                ),
+            ],
+        )
+        d = must(store.get_deadline("us-v-x", self.KEY))
+        assert d["filed_entry_ids"] == []
+        syncer._apply_verify_deadline_action(
+            case, 100, "America/New_York", d, {"type": "MARK_FILED"}, recent_entries=[]
+        )
+        d = must(store.get_deadline("us-v-x", self.KEY))
+        assert d["status"] == "met" and d["filed_entry_ids"] == []
+        rows, filings = summary_mod._deadline_filings(store, [d], [100], [])
+        assert filings == [] and "filed_on" not in rows[0]
+
+    def test_pre_column_pending_row_met_without_an_id_records_none(
+        self, store, case, monkeypatch
+    ):
+        self._run(
+            store,
+            case,
+            monkeypatch,
+            {1: [self.ADD]},
+            [_entry(1, "ORDER: response due by 6/4/2026", "2026-05-20")],
+        )
+        store.conn.execute("UPDATE deadlines SET filed_entry_ids=NULL")
+        d = must(store.get_deadline("us-v-x", self.KEY))
+        assert d["filed_entry_ids"] is None
+        CaseSyncer(
+            FakeCourtListener(dockets={100: _docket()}), store
+        )._apply_verify_deadline_action(
+            case, 100, "America/New_York", d, {"type": "MARK_FILED"}, recent_entries=[]
+        )
+        assert must(store.get_deadline("us-v-x", self.KEY))["filed_entry_ids"] == []
+
+    def test_identical_readd_on_a_met_row_keeps_its_filing(
+        self, store, case, monkeypatch
+    ):
+        # Re-reading the entry that created the row (its text changed, so the
+        # fingerprint did) re-emits the same ADD_DEADLINE. That has always
+        # set the row back to pending (unchanged here); the due date didn't
+        # move, so the recorded filing is kept rather than lost for good.
+        mark = {"type": "MARK_FILED", "deadline_key": self.KEY}
+        first = _entry(1, "ORDER: response due by 6/4/2026", "2026-05-20")
+        syncer = self._run(
+            store,
+            case,
+            monkeypatch,
+            {1: [self.ADD], 2: [mark]},
+            [first, _entry(2, "RESPONSE in Opposition by USA", "2026-06-03")],
+        )
+        assert must(store.get_deadline("us-v-x", self.KEY))["filed_entry_ids"] == [2]
+        again = dict(first, description=first["description"] + " (PDF now available)")
+        syncer.process_entry(case, 100, again)
+        d = must(store.get_deadline("us-v-x", self.KEY))
+        assert d["status"] == "pending"  # pre-existing behaviour, not changed
+        assert d["filed_entry_ids"] == [2]

@@ -2204,14 +2204,25 @@ class TestBuildSummaryUserMessage:
         assert "filed_on=" not in msg
         assert "filing=[D1]" in msg
         assert (
-            "--- [D1] entry #7 (RESPONDENT SUPPLEMENTAL BRIEF), met deadline "
-            "'Respondent supplemental brief' ---"
+            "--- [D1] entry #7, met deadline 'Respondent supplemental brief' ---"
         ) in msg
 
-    def test_withheld_date_is_not_leaked_by_the_header_description(self):
-        # us-v-chapman joint-status-report: docketed 08/30 against an 08/27
-        # deadline, so the date is withheld — the clerk's "(Entered:
-        # 08/30/2024)" must not carry it into the prompt instead.
+    @pytest.mark.parametrize(
+        "description",
+        [
+            # us-v-chapman joint-status-report: docketed 08/30 against 08/27.
+            "Joint STATUS REPORT by USA as to CHRISTINA CHAPMAN, JOHN DOE 1, "
+            "JOHN DOE 2, JOHN DOE 3 (Seifert, Karen) (Entered: 08/30/2024)",
+            # Forms no date filter catches reliably.
+            "RESPONDENT BRIEF filed by X. Served 27 July 2026 (late).",
+            "BRIEF served the 18th day of November, 2026",
+            "BRIEF served 11.18.2026",
+        ],
+    )
+    def test_withheld_date_header_leaves_out_the_docket_text(self, description):
+        # When the filing date is withheld, the header is only the token,
+        # entry number and deadline title — the docket text, which carries
+        # dates in too many forms to filter, is not printed at all.
         msg = llm._build_summary_user_message(
             case_name="X",
             aggregation_note=None,
@@ -2224,34 +2235,22 @@ class TestBuildSummaryUserMessage:
                 {
                     "ref": "D1",
                     "entry_number": 40,
-                    "description": "Joint STATUS REPORT by USA as to CHRISTINA "
-                    "CHAPMAN, JOHN DOE 1, JOHN DOE 2, JOHN DOE 3 (Seifert, Karen) "
-                    "(Entered: 08/30/2024)",
+                    "description": description,
                     "date_filed": None,
                     "deadline_titles": ["Joint Status Report"],
-                    "text": "REPORT BODY",
-                },
-                {
-                    "ref": "D2",
-                    "entry_number": 41,
-                    "description": "BRIEF [2185129] [Service Date: 07/24/2026 ] "
-                    "due July 24, 2026, docketed 2026-07-27",
-                    "date_filed": None,
-                    "text": "BRIEF BODY",
-                },
+                    "text": "BODY",
+                }
             ],
             primary_char_budget=100,
             disposition_char_budget=100,
         )
-        assert (
-            "--- [D1] entry #40 (Joint STATUS REPORT by USA as to CHRISTINA "
-            "CHAPMAN, JOHN DOE 1, JOHN DOE 2, JOHN DOE 3 (Seifert, Karen)), met "
-            "deadline 'Joint Status Report' ---"
-        ) in msg
-        for date in ("08/30/2024", "07/24/2026", "July 24, 2026", "2026-07-27"):
-            assert date not in msg
-        # With a date shown, the description is left as docketed.
-        shown = llm._build_summary_user_message(
+        assert "--- [D1] entry #40, met deadline 'Joint Status Report' ---" in msg
+        assert description not in msg
+        for fragment in ("08/30/2024", "27 July", "18th day", "11.18.2026"):
+            assert fragment not in msg
+
+    def test_shown_date_header_keeps_the_docket_text(self):
+        msg = llm._build_summary_user_message(
             case_name="X",
             aggregation_note=None,
             docket={"docket_number": "x", "court_id": "x"},
@@ -2271,7 +2270,19 @@ class TestBuildSummaryUserMessage:
             primary_char_budget=100,
             disposition_char_budget=100,
         )
-        assert "(STATUS REPORT (Entered: 08/26/2024)), filed 2024-08-26 ---" in shown
+        assert (
+            "--- [D1] entry #40 (STATUS REPORT (Entered: 08/26/2024)), "
+            "filed 2024-08-26 ---"
+        ) in msg
+
+    def test_ignored_filing_means_no_filed_on_either(self):
+        import re
+
+        p = re.sub(r"\s+", " ", llm.SUMMARY_SYSTEM_PROMPT)
+        assert (
+            "ignore it — and then do not state that row's ``filed_on`` either; "
+            'say the filing was made "by" the due date instead.'
+        ) in p
 
     def test_no_filings_section_without_filing_documents(self):
         msg = llm._build_summary_user_message(

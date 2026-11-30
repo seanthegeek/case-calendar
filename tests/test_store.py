@@ -1236,15 +1236,25 @@ class TestDeadlineFiledEntryIds:
             486117661
         ]
 
-    def test_unrecorded_row_reads_none_not_empty_list(self, store: Store):
-        # NULL (nothing recorded) must stay distinguishable from [] so the
-        # summary knows when to use its fallback.
+    def test_new_row_starts_at_empty_list_not_null(self, store: Store):
+        # NULL means "predates the column" — the summary then GUESSES the
+        # filing from the row's last source. A row created now must never
+        # look like that, so a caller that doesn't mention the field gets
+        # [] ("no filing recorded") at insert.
         store.upsert_deadline(_deadline())
         d = must(store.get_deadline("anthropic-v-dow", "govt-response-mtd"))
-        assert d["filed_entry_ids"] is None
-        store.upsert_deadline(_deadline(filed_entry_ids=[]))
+        assert d["filed_entry_ids"] == []
+        # Updating without the field keeps [].
+        store.upsert_deadline(_deadline(status="met"))
         d = must(store.get_deadline("anthropic-v-dow", "govt-response-mtd"))
         assert d["filed_entry_ids"] == []
+
+    def test_copied_pre_column_row_keeps_null(self, store: Store):
+        # The drift-heal rename deletes a row and re-inserts a copy; a copy
+        # of a pre-column row carries None and must stay NULL.
+        store.upsert_deadline(_deadline(filed_entry_ids=None))
+        d = must(store.get_deadline("anthropic-v-dow", "govt-response-mtd"))
+        assert d["filed_entry_ids"] is None
 
     def test_upsert_without_the_field_keeps_the_stored_value(self, store: Store):
         # A drift-heal rename, a title heal, or a reschedule that builds its

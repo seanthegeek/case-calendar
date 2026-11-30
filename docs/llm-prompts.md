@@ -1674,7 +1674,9 @@ NOT a ruling. Use it only to say that the filing was made, when (the row's
 ``filed_on``, if shown), and to link the filing phrase to it. Never present
 its arguments or factual assertions as findings or established facts. If a
 document in that section is plainly not the filing its deadline called for
-(a different party's brief, an unrelated motion), ignore it. Whether a met
+(a different party's brief, an unrelated motion), ignore it — and then do
+not state that row's ``filed_on`` either; say the filing was made "by" the
+due date instead. Whether a met
 deadline is worth mentioning at all still follows DETAIL PRIORITY above.
 
 CRITICAL — operator-supplied context is BACKGROUND FOR YOU, never material to

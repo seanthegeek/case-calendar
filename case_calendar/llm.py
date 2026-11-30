@@ -2532,7 +2532,9 @@ NOT a ruling. Use it only to say that the filing was made, when (the row's
 ``filed_on``, if shown), and to link the filing phrase to it. Never present
 its arguments or factual assertions as findings or established facts. If a
 document in that section is plainly not the filing its deadline called for
-(a different party's brief, an unrelated motion), ignore it. Whether a met
+(a different party's brief, an unrelated motion), ignore it — and then do
+not state that row's ``filed_on`` either; say the filing was made "by" the
+due date instead. Whether a met
 deadline is worth mentioning at all still follows DETAIL PRIORITY above.
 
 CRITICAL — operator-supplied context is BACKGROUND FOR YOU, never material to
@@ -2583,30 +2585,6 @@ through the ``[words](doc:Dn)`` token markers described under INLINE LINKS
 not name attorneys. Do not include the AI-mistakes disclaimer or the
 presumption of innocence — those are added by the page template, not by
 you."""
-
-
-# Dates in docket text, for stripping from a header whose date is withheld:
-# numeric (11/18/2026, 7/27/26, 2026-07-27) and written ("July 27, 2026").
-_DATE_TEXT_RE = re.compile(
-    r"\b\d{1,2}/\d{1,2}/\d{2,4}\b|\b\d{4}-\d{2}-\d{2}\b"
-    r"|\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?\s+"
-    r"\d{1,2},?\s+\d{4}\b",
-    re.IGNORECASE,
-)
-# A bracketed or parenthesized clerk note that carries a date ("(Entered:
-# 08/30/2024)", "(Filed on 8/28/2026)", "[Service Date: 07/24/2026 ]").
-_DATED_NOTE_RE = re.compile(
-    r"\s*[(\[][^()\[\]]*?(?:" + _DATE_TEXT_RE.pattern + r")[^()\[\]]*?[)\]]",
-    re.IGNORECASE,
-)
-
-
-def _strip_dates(text: str) -> str:
-    """``text`` with every date removed: whole dated clerk notes first, then
-    any date left in the prose, then the spacing tidied."""
-    text = _DATED_NOTE_RE.sub("", text)
-    text = _DATE_TEXT_RE.sub("", text)
-    return re.sub(r"\s{2,}", " ", text).strip()
 
 
 # Per-document character budget for the filings that met a deadline. They are
@@ -2814,29 +2792,30 @@ def _append_filing_block(
     """Render one document in the FILINGS THAT MET A DEADLINE section.
 
     Like :func:`_append_doc_block`, but the header names the deadline(s) the
-    filing met and prints the filing date ONLY when the summary pipeline
-    kept it (``date_filed`` is cleared for a filing docketed after its due
-    date, whose docketing date can differ from when it was served — see
-    ``summary._deadline_filings``). A header date the row withholds would
-    invite the model to state it.
+    filing met. The filing date and the entry's docket text appear ONLY when
+    the summary pipeline kept the date (``date_filed`` is cleared for a
+    filing docketed after its due date, whose docketing date can differ from
+    when it was served — see ``summary._deadline_filings``); otherwise the
+    header is just the token, entry number, and deadline title, because the
+    docket text would supply the withheld date.
     """
     ref = doc.get("ref")
     ref_tag = f"[{ref}] " if ref else ""
-    description = doc.get("description") or "untitled"
-    if doc.get("date_filed"):
-        filed = f", filed {doc['date_filed']}"
-    else:
-        # The date is withheld, so the docket text mustn't supply one either:
-        # "(Entered: 08/30/2024)", "[Service Date: 07/24/2026 ]" (us-v-chapman
-        # joint-status-report, anthropic-v-dow 472206093).
-        filed = ""
-        description = _strip_dates(description) or "untitled"
     met = "; ".join(repr(t) for t in doc.get("deadline_titles") or [])
     met_part = f", met deadline {met}" if met else ""
-    parts.append(
-        f"--- {ref_tag}entry #{doc.get('entry_number')} "
-        f"({description}){filed}{met_part} ---"
-    )
+    if doc.get("date_filed"):
+        parts.append(
+            f"--- {ref_tag}entry #{doc.get('entry_number')} "
+            f"({doc.get('description') or 'untitled'}), "
+            f"filed {doc['date_filed']}{met_part} ---"
+        )
+    else:
+        # The date is withheld, so the docket text is left out entirely: it
+        # carries dates in more forms than any filter can catch ("(Entered:
+        # 08/30/2024)", "[Service Date: 07/24/2026 ]", "Served 27 July
+        # 2026"). The document body can still carry dates; the prompt rule
+        # "never state a filing date the row does not give" covers that.
+        parts.append(f"--- {ref_tag}entry #{doc.get('entry_number')}{met_part} ---")
     parts.append(_truncate(doc.get("text"), char_budget))
     parts.append("")
 

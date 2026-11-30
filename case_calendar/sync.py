@@ -3298,6 +3298,11 @@ class CaseSyncer:
                 merged["filed_entry_ids"] = filed
                 if filed_eid not in sources:
                     sources.append(filed_eid)
+            else:
+                # Met, but the filing couldn't be named: record "none" ([]),
+                # never leave NULL — NULL would make the summary treat the row
+                # as one from before the column and guess its last source.
+                merged["filed_entry_ids"] = list(deadline.get("filed_entry_ids") or [])
         elif atype == "RESCHEDULE_HEARING":
             local_date = action.get("local_date")
             if not local_date:
@@ -3350,18 +3355,21 @@ class CaseSyncer:
         Accepted only when it is one of the recent entries the model was
         shown — the same "the model can only cite what it saw" check
         :meth:`_delete_hallucination_allowed` applies. Only a real integer
-        or a string of digits counts as an id — not a boolean, and not a
-        float: ``json.loads`` turns ``1e999`` or ``Infinity`` into
-        ``float('inf')`` (``int()`` of it raises OverflowError) and
-        ``int(5.9)`` would silently become entry 5. A missing, malformed, or
-        unseen id records nothing (the deadline is still marked met) and
-        logs at INFO.
+        or a string of ASCII digits counts as an id — not a boolean, not a
+        float (``json.loads`` turns ``1e999`` or ``Infinity`` into
+        ``float('inf')``, whose ``int()`` raises; ``int(5.9)`` would silently
+        become entry 5), and not other Unicode digits ("²", "٣", full-width
+        "１２"). A negative integer parses but never matches a shown entry id.
+        A missing, malformed, or unseen id records no filing (``[]``; the
+        deadline is still marked met) and logs at INFO.
         """
         raw = action.get("entry_id")
         eid: Optional[int] = None
         if isinstance(raw, int) and not isinstance(raw, bool):
             eid = raw
-        elif isinstance(raw, str) and raw.strip().isdigit():
+        elif isinstance(raw, str) and re.fullmatch(r"\d+", raw.strip(), re.ASCII):
+            # ASCII digits only: str.isdigit() / int() also take "²", "٣"
+            # and full-width "１２".
             eid = int(raw.strip())
         shown = {e.get("entry_id") for e in recent_entries}
         if eid is not None and eid in shown:

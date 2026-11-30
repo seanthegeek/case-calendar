@@ -163,7 +163,7 @@ CREATE TABLE IF NOT EXISTS deadlines (
     m365_event_id TEXT,
     docket_id INTEGER,            -- docket whose entry most recently updated this row
     source_entry_ids TEXT NOT NULL, -- JSON list of entry IDs
-    filed_entry_ids TEXT,         -- JSON list of the entry IDs recorded as the filing(s) that met the deadline; NULL = nothing recorded (rows written before the column existed)
+    filed_entry_ids TEXT,         -- JSON list of the entry IDs recorded as the filing(s) that met the deadline; [] = none recorded (every new row starts here); NULL = the row predates the column
     last_updated TEXT NOT NULL,
     PRIMARY KEY (case_id, deadline_key)
 );
@@ -1616,24 +1616,41 @@ class Store:
         # (new deadline / status change / reschedule) flags the summary
         # stale while a metadata-only re-save does not.
         #
-        # ``filed_entry_ids`` follows the COALESCE rule: a caller that doesn't
-        # pass it (``None`` — the drift-heal rename, a title heal, a verify
-        # pass that couldn't name the filing) keeps the stored value, so
-        # nothing but an explicit list can erase the recorded filing.
+        # ``filed_entry_ids`` has three states (see the schema comment):
+        # NULL = the row predates the column (the summary may guess its
+        # filing), [] = no filing recorded, a list = the recorded filings.
+        # - A brand-new row whose caller doesn't mention the field starts at
+        #   [] here, so no caller can forget and leave a new row looking like
+        #   a pre-column one. A caller that copies a stored row (the
+        #   drift-heal rename re-inserts dict(row)) passes its value through,
+        #   so a pre-column row keeps its NULL.
+        # - On an update, ``None`` (a reschedule that builds a fresh dict)
+        #   keeps the stored value through COALESCE; callers that copy the
+        #   stored row (title heal, verify pass, CANCEL_DEADLINE) pass the
+        #   stored value back.
         prior = self.conn.execute(
             "SELECT status, due_at_utc, docket_id, filed_entry_ids FROM deadlines "
             "WHERE case_id=? AND deadline_key=?",
             (d["case_id"], d["deadline_key"]),
         ).fetchone()
         filed_ids = d.get("filed_entry_ids")
-        # A row that LEAVES met (an extension re-opens it, a cancellation)
-        # no longer has a filing that met it. Clear the record to [] —
-        # "nothing recorded", which also turns off the summary's legacy
-        # fallback — so a later MARK_FILED that can't name its filing
-        # doesn't inherit the old one and its old date.
-        # (Callers that copy the stored row — CANCEL_DEADLINE's dict(existing)
-        # — pass the old list back, so this applies whatever they pass.)
-        if prior is not None and prior["status"] == "met" and d["status"] != "met":
+        if prior is None and "filed_entry_ids" not in d:
+            filed_ids = []
+        # A met row that is re-opened to a NEW due date (an extension) or
+        # cancelled no longer has a filing that met it: clear the record to
+        # [] so a later MARK_FILED that can't name its filing doesn't inherit
+        # the old one and its old date. Whatever the caller passes
+        # (CANCEL_DEADLINE copies the stored row). An identical re-add — the
+        # extractor re-reading the entry that created the row emits the same
+        # ADD_DEADLINE, which sets it back to pending — keeps the filing.
+        if (
+            prior is not None
+            and prior["status"] == "met"
+            and d["status"] != "met"
+            and (
+                d["status"] == "cancelled" or prior["due_at_utc"] != d.get("due_at_utc")
+            )
+        ):
             filed_ids = []
         self.conn.execute(
             """
@@ -1715,8 +1732,8 @@ class Store:
     def _row_to_deadline(row: sqlite3.Row) -> dict[str, Any]:
         d = dict(row)
         d["source_entry_ids"] = _decode_source_entry_ids(d.get("source_entry_ids"))
-        # NULL stays None (nothing recorded — a row from before the column
-        # existed) so readers can tell it from an explicit empty list.
+        # NULL stays None (a row from before the column existed) so readers
+        # can tell it from [] (no filing recorded).
         raw_filed = d.get("filed_entry_ids")
         d["filed_entry_ids"] = (
             None if raw_filed is None else _decode_source_entry_ids(raw_filed)
