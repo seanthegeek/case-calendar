@@ -36,7 +36,10 @@ adheres to [Semantic Versioning][semver].
   rules can read, not be court-issued, be an amicus brief only for an
   amicus deadline, come from the party the deadline calls on, and pass the
   date check), or none.
-  The answer is stored; nothing is guessed after that. A second filing on a
+  The answer is stored; nothing is guessed after that. If the extra filing
+  documents push a summary prompt past a local model's context window, the
+  summary is regenerated once without them (logged as a warning) instead of
+  showing the context-window refusal. A second filing on a
   met deadline, or a later change to a recorded filing (its PDF becoming
   available), marks the summary for regeneration; cancelling a deadline
   clears its recorded filing. **Back up the store before upgrading: the
@@ -47,9 +50,7 @@ adheres to [Semantic Versioning][semver].
   **Stop the `serve` service before the new version first opens the
   store**: an old `serve` still running alongside can insert deadline rows
   after the upgrade that the new version's next open would then have to
-  guess a filing for. If the extra filing documents push a summary prompt
-  past a local model's context window, the summary is regenerated once
-  without them instead of showing the context-window refusal.
+  guess a filing for.
   A deadline row whose stored values the upgrade can't use gets no filing
   instead of stopping the upgrade, with a warning in the log when reading
   the row fails outright (including text SQLite can't decode). A failure

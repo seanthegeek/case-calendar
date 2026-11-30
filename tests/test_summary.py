@@ -7297,6 +7297,39 @@ class TestDeadlineFilings:
         assert 486117661 not in persisted["source_entry_ids"]
         assert any("retrying once without them" in r.message for r in caplog.records)
 
+    def test_retry_grounding_and_citation_text_leave_the_filing_out(
+        self, store, patch_pdf, monkeypatch
+    ):
+        # The retry's guards must judge the prose against what the retry was
+        # given: a figure only the dropped filing carries can't count as
+        # grounded, and its text can't count toward the citation tallies.
+        calls = self._overflow_with_filings(store, patch_pdf, monkeypatch)
+        marker = "MARKER-FIGURE $7,777,777 and 41 U.S.C. § 9999"
+        patch_pdf["texts"][502013863] += " " + marker
+        guarded: list[dict[str, Any]] = []
+        real = summary._generate_guarded_summary
+
+        def spy(**kwargs):
+            guarded.append(kwargs)
+            return real(**kwargs)
+
+        monkeypatch.setattr(summary, "_generate_guarded_summary", spy)
+        summarize_docket(
+            cl=_FakeCourtListener({}),
+            store=store,
+            case=self._case(),
+            docket_id=self.DKT,
+        )
+        assert len(guarded) == 2 and len(calls) == 2
+        first, retry = guarded
+        # The first attempt included the filing — its stored plain_text is
+        # empty, so its extracted text joins the citation corpus too...
+        assert marker in first["source_text"]
+        assert marker in (first["citation_text"] or "")
+        # ...the retry, which dropped it, includes it in neither.
+        assert marker not in retry["source_text"]
+        assert marker not in (retry["citation_text"] or "")
+
     def test_retry_that_still_overflows_stores_the_refusal(
         self, store, patch_pdf, monkeypatch
     ):

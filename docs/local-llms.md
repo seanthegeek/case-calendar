@@ -346,8 +346,11 @@ again afterward against the tokens the server reports it actually read — it
 **refuses instead of emitting a truncated result**: extraction skips the entry
 (logged, retried next sync), the verify/dedupe passes return a no-op, and a
 summary stores a short "this docket's documents are too large to summarize
-within the model's configured context window" message on the index. Each refusal
-logs a `WARNING` naming the remedy. So the fix below is about *avoiding* the
+within the model's configured context window" message on the index — except
+that a summary whose prompt overflows only because of the optional filings
+that met a deadline is first retried once without them, and only refused if
+that still doesn't fit. Each refusal (and each such retry) logs a `WARNING`
+naming the remedy. So the fix below is about *avoiding* the
 refusal, not preventing silent corruption.
 
 **Set the window to 128K (`131072`) — the full window the default model

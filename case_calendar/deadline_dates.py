@@ -22,10 +22,36 @@ from zoneinfo import ZoneInfo
 FILING_LATE_GRACE_DAYS = 7
 
 
+_UTC = ZoneInfo("UTC")
+
+
+def stored_timezone(value: Any) -> ZoneInfo:
+    """The timezone a stored row's ``timezone`` value names, or UTC.
+
+    Only a non-empty ``str`` that ``ZoneInfo`` can load names a timezone.
+    Anything else — NULL or empty, a BLOB or a number from a hand-edited
+    row, an unknown name (ZoneInfoNotFoundError, a KeyError), a malformed
+    one (ValueError), or one too long to use as a file name (OSError: the
+    zone database is looked up by path) — resolves to UTC, one rule for
+    every unreadable value. UTC rather than "no date": the row's due date
+    is stored in UTC, so reading it in UTC is off by at most a day near
+    midnight, while "no date" would silently drop a valid filing; it is
+    also what an unknown name already did before this helper existed.
+    """
+    if not isinstance(value, str) or not value:
+        return _UTC
+    try:
+        return ZoneInfo(value)
+    except (KeyError, ValueError, OSError):
+        return _UTC
+
+
 def due_local_date(deadline: dict[str, Any]) -> Optional[str]:
     """The deadline's due date in the court's local time (``YYYY-MM-DD``),
-    read with the row's own ``timezone``; None when the row has no date or
-    an unreadable one."""
+    read with the row's own ``timezone`` (:func:`stored_timezone`: an
+    unreadable timezone reads as UTC); None when the row has no due date or
+    one that can't be read (not ISO, or outside the dates Python can
+    represent once shifted)."""
     due = deadline.get("due_at_utc")
     if not due:
         return None
@@ -35,14 +61,7 @@ def due_local_date(deadline: dict[str, Any]) -> Optional[str]:
         return None
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
-    try:
-        tz = ZoneInfo(deadline.get("timezone") or "UTC")
-    except (ValueError, KeyError):
-        tz = ZoneInfo("UTC")
-    except OSError:
-        # ZoneInfo looks the name up as a file path, so an over-long
-        # timezone string raises "File name too long": read as no date.
-        return None
+    tz = stored_timezone(deadline.get("timezone"))
     try:
         return dt.astimezone(tz).date().isoformat()
     except OverflowError:

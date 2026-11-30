@@ -3301,3 +3301,25 @@ class TestStubBodyRepairHelpers:
         )
         row = store.conn.execute("SELECT description FROM entries").fetchone()
         assert row["description"] == "ORIGINAL"
+
+
+class TestFilingEntryCheckWithUnreadableTimezone:
+    @pytest.mark.parametrize(
+        "value",
+        [b"America/New_York", 7, "America/" + "x" * 300],
+        ids=["blob", "int", "long"],
+    )
+    def test_is_deadline_filing_entry_does_not_raise(self, store: Store, value):
+        # process_entry calls this for every re-read entry; a hand-edited
+        # timezone must not crash it.
+        due = "2026-01-20T21:00:00+00:00"
+        store.upsert_deadline(
+            _deadline(
+                status="met",
+                filed_entry_ids=[2],
+                filed_for_due_at_utc=due,
+                due_at_utc=due,
+            )
+        )
+        store.conn.execute("UPDATE deadlines SET timezone=?", (value,))
+        assert store.is_deadline_filing_entry("anthropic-v-dow", 2) is True

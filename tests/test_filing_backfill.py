@@ -330,7 +330,6 @@ _UNREADABLE_ROW_EDITS = [
         False,
     ),
     ("docket_id text", "docket_id", "abc", True),
-    ("timezone blob", "timezone", b"\xff", True),
     ("title blob", "title", b"x", True),
     ("due_at_utc int", "due_at_utc", 5, False),
 ]
@@ -717,3 +716,25 @@ def test_backfill_rejects_a_guess_dated_before_the_deadline_was_set(tmp_path):
     s.close()
     Store(path).close()
     assert _values(path)["govt-response"] == ([], None)
+
+
+def test_unreadable_timezone_is_read_in_utc(tmp_path, caplog):
+    # A BLOB timezone isn't an unreadable row: deadline_dates.stored_timezone
+    # reads any unusable timezone as UTC, so the row is judged (and here
+    # credited) like any other, with no warning.
+    import logging
+
+    path = tmp_path / "s.sqlite"
+    s = Store(path)
+    _seed(s)
+    s.conn.execute(
+        "UPDATE deadlines SET timezone=?, filed_entry_ids=NULL, filed_for_due_at_utc=NULL "
+        "WHERE deadline_key='govt-response'",
+        (b"\xff",),
+    )
+    s.conn.commit()
+    s.close()
+    with caplog.at_level(logging.WARNING, logger="case_calendar.filing_backfill"):
+        Store(path).close()
+    assert _values(path)["govt-response"] == ([2], DUE)
+    assert not [r for r in caplog.records if r.levelno == logging.WARNING]

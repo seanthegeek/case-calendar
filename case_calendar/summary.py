@@ -3695,8 +3695,9 @@ def summarize_docket(
             # they tip a docket that used to fit over the model's context
             # window, summarize without them rather than refuse: the
             # deadline rows keep their filed_on, only the filing documents
-            # and their link tokens go.
-            log.info(
+            # and their link tokens go. Logged at WARNING: dropping them
+            # changes what subscribers read (no filing link or text).
+            log.warning(
                 "summary: docket %s — prompt with %d filing document(s) "
                 "exceeds the context window (%s); retrying once without them",
                 docket_id,

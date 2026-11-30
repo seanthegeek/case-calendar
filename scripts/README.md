@@ -22,7 +22,8 @@ before that first open, too: an old `serve` still running alongside can add
 deadline rows the new version would then have to guess a filing for.
 `upgrade-prod` already stops the service before it pulls the new code and
 runs `emit` (the first open by the new code), but it does not back up the
-prod store first. `sync-via-prod` pulls the new code and runs `sync` while
+prod store first. `sync-via-prod` pulls the new code and runs `sync` (or,
+with `--prune`, `prune --apply` first — then that is the first open) while
 the old `serve` is still running (it restarts the service afterwards), and
 it backs up only the local dev store — so for this upgrade, stop the service
 and back up the prod store by hand before running it.
