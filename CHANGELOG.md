@@ -12,8 +12,8 @@ adheres to [Semantic Versioning][semver].
 
 ### Fixed
 
-- **A met deadline no longer flips back to pending when its entry is read
-  again.** When sync re-read the entry that created a deadline (its text
+- **A met deadline or held hearing no longer flips back when its entry is
+  read again.** When sync re-read the entry that created a deadline (its text
   changed because a PDF became available, or a clerk edited it), the same
   deadline was re-added and the row went from "met" to "pending"; the
   automatic past-due sweep then marked it "passed". A later order that
@@ -22,11 +22,18 @@ adheres to [Semantic Versioning][semver].
   the court-local due day (in the row's stored timezone) is unchanged, or
   when both the old and new deadline have no date, and a "passed" row stays
   passed only when the due time is exactly the same. Everything else,
-  including a "cancelled" row, returns to "pending". This does not handle
-  entries read out of filing order: re-reading an older order after a
-  deadline was extended can still move the date back and reopen the row, as
-  it did before. Hearings have the same behaviour and are left for a
-  follow-up.
+  including a "cancelled" row, returns to "pending". Hearings had the same
+  problem: re-reading the entry that set a hearing that has since been held,
+  a later order restating it, or a location or dial-in correction flipped
+  the row from "held" back to "scheduled". A "held" hearing now stays held
+  unless the action moves its start to a different court-local day (in the
+  row's stored timezone); a time-only change on the same day keeps it held
+  and saves the new time. An "add" or "reschedule" still revives a
+  "cancelled" hearing to "scheduled", but a details-only update no longer
+  does: it keeps the hearing cancelled. This does not handle entries read
+  out of filing order: re-reading an older order after a deadline or hearing
+  was moved can still move the date back and reopen the row, as it did
+  before.
 
 - **Two reconcile tests no longer depend on today's date.** The
   `TestReconcilePendingDocuments` tests compared a "last checked" time

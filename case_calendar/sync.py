@@ -645,6 +645,35 @@ def _status_after_readd(
     return "pending"
 
 
+def _hearing_status_after_update(
+    existing: dict[str, Any],
+    new_starts_utc: Optional[str],
+    atype: str,
+) -> str:
+    """Status a hearing row takes when an ADD / RESCHEDULE / UPDATE_DETAILS
+    action lands on an existing row.
+
+    A held hearing stays held when the action does not move it to a different
+    court-local day (days are compared in the row's stored timezone, the same
+    one the new start is converted with); an action with no date leaves the
+    start unchanged, so an UPDATE_DETAILS normally keeps it held. A cancelled hearing stays cancelled for
+    UPDATE_DETAILS and is revived to ``scheduled`` by an ADD or RESCHEDULE.
+    Anything else is ``scheduled``.
+    """
+    status = existing.get("status") or "scheduled"
+    if status == "cancelled":
+        return "cancelled" if atype == "UPDATE_DETAILS" else "scheduled"
+    if status != "held":
+        return "scheduled"
+    old_start = existing.get("starts_at_utc")
+    if new_starts_utc == old_start:
+        return "held"
+    tz = existing.get("timezone") or "UTC"
+    if _local_day(old_start, tz) == _local_day(new_starts_utc, tz):
+        return "held"
+    return "scheduled"
+
+
 def _append_audit_line(
     existing_audit: Optional[str],
     source: str,
@@ -3831,6 +3860,20 @@ class CaseSyncer:
             existing.get("significance") if existing else None
         )
 
+        # A re-read of the entry that set a hearing, a restating order, or a
+        # details-only update must not flip a held hearing back to scheduled.
+        status = "scheduled"
+        if existing is not None:
+            status = _hearing_status_after_update(existing, starts_utc, atype)
+            if status != "scheduled":
+                log.info(
+                    "keeping hearing status %r on %s: case=%s key=%r entry=%s",
+                    status,
+                    atype,
+                    case.case_id,
+                    key,
+                    eid,
+                )
         merged: dict[str, Any] = {
             "case_id": case.case_id,
             "hearing_key": key,
@@ -3851,7 +3894,7 @@ class CaseSyncer:
             or (existing.get("notes") if existing else None),
             "dial_in": action.get("dial_in")
             or (existing.get("dial_in") if existing else None),
-            "status": "scheduled",
+            "status": status,
             "significance": significance,
             "gcal_event_id": existing.get("gcal_event_id") if existing else None,
             "docket_id": sticky_docket_id,
