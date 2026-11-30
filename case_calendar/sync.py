@@ -1843,12 +1843,39 @@ def _party_filing_flag(action: dict[str, Any]) -> bool:
 
 
 def _party_filing_outcome(action: dict[str, Any]) -> str:
-    """``"true"``, ``"false"`` (present but not a literal true), or
-    ``"missing"`` — what every MARK_FILED log line reports, so a grep for
-    ``party_filing=missing`` shows whether the model returns the field."""
-    if "party_filing" not in action:
-        return "missing"
-    return "true" if _party_filing_flag(action) else "false"
+    """``"true"`` or ``"false"`` for a literal JSON boolean; ``"missing"``
+    for anything else — the key absent, ``null``, a string, a number. What
+    every MARK_FILED log line reports, so a grep for
+    ``party_filing=missing`` shows whether the model answers the field. A
+    ``null`` counts as missing because OpenAI-style strict schemas
+    (``_to_openai_strict_schema``) make every property required, so a model
+    that ignores the field there still sends the key, as ``null``."""
+    value = action.get("party_filing")
+    if value is True:
+        return "true"
+    if value is False:
+        return "false"
+    return "missing"
+
+
+def _log_mark_filed(
+    action: dict[str, Any],
+    case_id: str,
+    key: Any,
+    entry_id: Any,
+    source: str,
+    outcome: str,
+) -> None:
+    """The one INFO line every MARK_FILED logs, whatever happens to it."""
+    log.info(
+        "MARK_FILED party_filing=%s case=%s key=%r entry=%r source=%s — %s",
+        _party_filing_outcome(action),
+        case_id,
+        key,
+        entry_id,
+        source,
+        outcome,
+    )
 
 
 def _record_filing(row: dict[str, Any], eid: int) -> tuple[list[int], Optional[str]]:
@@ -3321,29 +3348,36 @@ class CaseSyncer:
         elif atype == "MARK_FILED":
             merged["status"] = "met"
             usable_eid = self._verify_filed_entry_id(action, recent_entries or [])
-            filed_eid = usable_eid if _party_filing_flag(action) else None
-            log.info(
-                "MARK_FILED party_filing=%s case=%s key=%r entry=%r source=verify — %s",
-                _party_filing_outcome(action),
+            has_due = bool(deadline.get("due_at_utc"))
+            filed_eid = usable_eid if _party_filing_flag(action) and has_due else None
+            if usable_eid is None:
+                note = (
+                    " (entry_id missing, malformed, or not among the "
+                    f"{len(recent_entries or [])} recent entries shown)"
+                )
+            elif not has_due:
+                note = " (deadline has no due date)"
+            else:
+                note = ""
+            _log_mark_filed(
+                action,
                 case.case_id,
                 deadline.get("deadline_key"),
                 action.get("entry_id"),
+                "verify",
                 "recording the filing"
                 if filed_eid is not None
-                else "marking met without recording a filing"
-                + (
-                    ""
-                    if usable_eid is not None
-                    else " (entry_id missing, malformed, or not among the "
-                    f"{len(recent_entries or [])} recent entries shown)"
-                ),
+                else "marking met without recording a filing" + note,
             )
+            # The cited entry joins the audit trail whenever it is a valid,
+            # shown id — like the extractor's MARK_FILED, which always adds
+            # the entry it processed, filing or not.
+            if usable_eid is not None and usable_eid not in sources:
+                sources.append(usable_eid)
             if filed_eid is not None:
                 filed, filed_for = _record_filing(deadline, filed_eid)
                 merged["filed_entry_ids"] = filed
                 merged["filed_for_due_at_utc"] = filed_for
-                if filed_eid not in sources:
-                    sources.append(filed_eid)
             else:
                 # Met, but no filing named: keep the existing list (or [] —
                 # "none recorded"); the summary ignores a list recorded for a
@@ -3957,6 +3991,15 @@ class CaseSyncer:
         key = action.get("deadline_key")
         if not key:
             log.warning("deadline action without deadline_key: %s", action)
+            if atype == "MARK_FILED":
+                _log_mark_filed(
+                    action,
+                    case.case_id,
+                    key,
+                    entry["id"],
+                    "extractor",
+                    "no deadline_key",
+                )
             return
 
         # ADD_DEADLINE with no date is allowed ONLY when the LLM explicitly
@@ -4023,6 +4066,15 @@ class CaseSyncer:
                 entry["id"],
                 atype,
             )
+            if atype == "MARK_FILED":
+                _log_mark_filed(
+                    action,
+                    case.case_id,
+                    key,
+                    entry["id"],
+                    "extractor",
+                    "rejected: cross-court",
+                )
             return
         eid = entry["id"]
         prev_sources = list(existing.get("source_entry_ids", [])) if existing else []
@@ -4083,34 +4135,43 @@ class CaseSyncer:
                 # Record THIS entry as the filing that met the deadline — so
                 # the summary can read and link it — only when the model
                 # judged the entry itself to be that filing (party_filing:
-                # true). Its MARK_FILED has landed on the order granting the
-                # motion; the model reads the whole entry, which no rule over
-                # the docket text can match. Otherwise the row is still met,
-                # with nothing new recorded.
-                recording = _party_filing_flag(action)
-                log.info(
-                    "MARK_FILED party_filing=%s case=%s key=%r entry=%s "
-                    "source=extractor — %s",
-                    _party_filing_outcome(action),
+                # true). The extractor has marked deadlines met on the order
+                # that granted a motion; the model reads the whole entry,
+                # which no rule over the docket text can judge reliably. A
+                # deadline with no due date (a conditional one) gets no
+                # recorded filing: a filing is tied to the due date it met,
+                # and the summary only uses filings recorded for a date.
+                # Otherwise the row is still met, with nothing new recorded.
+                recording = _party_filing_flag(action) and bool(
+                    existing.get("due_at_utc")
+                )
+                _log_mark_filed(
+                    action,
                     case.case_id,
                     key,
                     eid,
+                    "extractor",
                     "recording the filing"
                     if recording
-                    else "marking met without recording a filing",
+                    else "marking met without recording a filing"
+                    + (
+                        ""
+                        if existing.get("due_at_utc")
+                        else " (deadline has no due date)"
+                    ),
                 )
                 if recording:
                     filed, filed_for = _record_filing(existing, eid)
                     merged.update(filed_entry_ids=filed, filed_for_due_at_utc=filed_for)
                 self.store.upsert_deadline(merged)
             else:
-                log.info(
-                    "MARK_FILED party_filing=%s case=%s key=%r entry=%s "
-                    "source=extractor — unknown key, no row to update",
-                    _party_filing_outcome(action),
+                _log_mark_filed(
+                    action,
                     case.case_id,
                     key,
                     entry["id"],
+                    "extractor",
+                    "unknown key, no row to update",
                 )
             return
 

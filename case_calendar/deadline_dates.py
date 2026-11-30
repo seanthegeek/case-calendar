@@ -39,7 +39,12 @@ def due_local_date(deadline: dict[str, Any]) -> Optional[str]:
         tz = ZoneInfo(deadline.get("timezone") or "UTC")
     except (ValueError, KeyError):
         tz = ZoneInfo("UTC")
-    return dt.astimezone(tz).date().isoformat()
+    try:
+        return dt.astimezone(tz).date().isoformat()
+    except OverflowError:
+        # Year 1 west of UTC, or year 9999 east of it, falls outside the
+        # dates Python can represent once shifted: read as no date.
+        return None
 
 
 def filing_timing(

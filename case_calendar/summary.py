@@ -1578,10 +1578,12 @@ def _filing_documents(
     readable text, so a filing whose PDF isn't available doesn't use up a
     slot. At most ``_FILING_MAX_ATTEMPTS`` text extractions are tried per
     summary, so a docket full of unreadable filings can't trigger an
-    unbounded run of PDF fetches and OCR on every regeneration. Text comes from :func:`_attach_text` (the same chain as every
-    other document — CourtListener ``plain_text``, else we extract the PDF
-    text ourselves, OCR included) WITHOUT the description fallback; a filing
-    with no readable document is skipped (its row keeps ``filed_on``).
+    unbounded run of PDF fetches and OCR on every regeneration.
+
+    Text comes from :func:`_attach_text` (the same chain as every other
+    document — CourtListener ``plain_text``, else we extract the PDF text
+    ourselves, OCR included) WITHOUT the description fallback; a filing with
+    no readable document is skipped (its row keeps ``filed_on``).
     Drops a filing whose text matches a document already in
     ``already_included`` (the primary / disposition set), cuts each text to
     ``llm.FILING_CHAR_BUDGET`` characters, clears ``date_filed`` for a late

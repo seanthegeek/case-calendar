@@ -314,21 +314,20 @@ def test_backfill_skips_a_row_another_process_filled_in(tmp_path, monkeypatch):
     assert values["govt-response"] == ([2], DUE)
 
 
-# Hand-edited values the guess can't read (review round 8, shapes.py). Each
-# is applied to ONE row; that row must get [] with a WARNING while the store
-# still opens and the other rows keep their filings. Rather than recognise
-# each shape, the backfill isolates every row.
-# The last field says whether the guess raises (isolated with a WARNING) or
-# reads the value as "nothing usable" on its own (the decoder returns [] for
-# a deeply nested list; an integer due date reads as no date).
+# Hand-edited values the guess can't use. Each is applied to ONE row; that
+# row must get [] while the store still opens and the other rows keep their
+# filings. The last field says whether reading the row raises (the backfill
+# isolates the row and logs a WARNING) or the value is simply read as
+# "nothing usable" (no WARNING): a deeply nested list decodes to no ids, and
+# an integer or out-of-range due date reads as no date.
 _UNREADABLE_ROW_EDITS = [
     ("source_entry_ids deeply nested", "source_entry_ids", "[" * 100000, False),
-    ("due_at_utc year 1", "due_at_utc", "0001-01-01T00:00:00+00:00", True),
+    ("due_at_utc year 1", "due_at_utc", "0001-01-01T00:00:00+00:00", False),
     (
         "due_at_utc year 9999 east of UTC",
         "due_at_utc",
         "9999-12-31T23:59:59+00:00",
-        True,
+        False,
     ),
     ("docket_id text", "docket_id", "abc", True),
     ("timezone blob", "timezone", b"\xff", True),
@@ -445,3 +444,36 @@ def test_backfill_log_counts_only_rows_it_wrote(tmp_path, monkeypatch, caplog):
         "the audited heuristics credit, 3 set to [], 1 already filled in by another "
         "process"
     )
+
+
+def test_database_error_aborts_the_backfill_so_the_next_open_retries(
+    tmp_path, monkeypatch
+):
+    # A locked database (or any sqlite3 error) is about the environment, not
+    # a row: it must not be frozen as [] forever.
+    path = _old_schema_store(tmp_path, drop_columns=False)
+
+    def locked(self, *a, **k):
+        raise sqlite3.OperationalError("database is locked")
+
+    opened: list[sqlite3.Connection] = []
+    real_connect = sqlite3.connect
+
+    def recording_connect(*a, **k):
+        conn = real_connect(*a, **k)
+        opened.append(conn)
+        return conn
+
+    with monkeypatch.context() as m:
+        m.setattr(Store, "get_docket_meta", locked)
+        m.setattr(sqlite3, "connect", recording_connect)
+        with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+            Store(path)
+    # The failed open closed its own connection rather than leaking it.
+    assert len(opened) == 1
+    with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+        opened[0].execute("SELECT 1")
+    values = _values(path)
+    assert all(v == (None, None) for v in values.values())
+    Store(path).close()
+    assert _values(path) == EXPECTED

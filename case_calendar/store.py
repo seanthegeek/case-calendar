@@ -347,9 +347,18 @@ class Store:
         # files appear next to the DB; include them in backups.
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA busy_timeout=5000")
-        self.conn.executescript(SCHEMA)
-        self._migrate()
-        self.conn.commit()
+        try:
+            self.conn.executescript(SCHEMA)
+            self._migrate()
+            self.conn.commit()
+        except BaseException:
+            # A failed open (for example a database error inside the one-time
+            # filing backfill) must not leave the connection open: roll back
+            # the half-done migration so the next open retries it, close the
+            # connection, and let the error reach the caller unchanged.
+            self.conn.rollback()
+            self.conn.close()
+            raise
 
     def _migrate(self) -> None:
         """Idempotent ALTER TABLE for columns added after first release."""

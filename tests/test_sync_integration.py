@@ -8913,7 +8913,14 @@ class TestMarkFiledLogLine:
 
     @pytest.mark.parametrize(
         "flag,outcome,recorded",
-        [(True, "true", [2]), (False, "false", []), ("missing", "missing", [])],
+        [
+            (True, "true", [2]),
+            (False, "false", []),
+            ("missing", "missing", []),
+            # OpenAI-style strict schemas send every key, so a model that
+            # ignores the field sends null: that is "missing", not "false".
+            (None, "missing", []),
+        ],
     )
     def test_extractor_logs_the_outcome(
         self, store, monkeypatch, caplog, flag, outcome, recorded
@@ -8946,7 +8953,14 @@ class TestMarkFiledLogLine:
 
     @pytest.mark.parametrize(
         "flag,outcome,recorded",
-        [(True, "true", [2]), (False, "false", []), ("missing", "missing", [])],
+        [
+            (True, "true", [2]),
+            (False, "false", []),
+            ("missing", "missing", []),
+            # OpenAI-style strict schemas send every key, so a model that
+            # ignores the field sends null: that is "missing", not "false".
+            (None, "missing", []),
+        ],
     )
     def test_verify_logs_the_outcome(
         self, store, monkeypatch, caplog, flag, outcome, recorded
@@ -9007,6 +9021,128 @@ class TestMarkFiledLogLine:
             "MARK_FILED party_filing=true case=us-v-x key='ghost' entry=2 "
             "source=extractor — unknown key, no row to update"
         ]
+
+    def test_no_deadline_key_still_logs_the_line(self, store, monkeypatch, caplog):
+        import logging
+
+        with caplog.at_level(logging.INFO, logger="case_calendar.sync"):
+            _filing_run(
+                store,
+                monkeypatch,
+                {2: [{"type": "MARK_FILED", "party_filing": True}]},
+                [_entry(2, "RESPONSE by USA", "2026-06-03")],
+            )
+        assert self._lines(caplog) == [
+            "MARK_FILED party_filing=true case=us-v-x key=None entry=2 "
+            "source=extractor — no deadline_key"
+        ]
+
+    def test_cross_court_rejection_still_logs_the_line(
+        self, store, monkeypatch, caplog
+    ):
+        import logging
+
+        case = CaseConfig(
+            case_id="us-v-x",
+            name="United States v. X",
+            dockets=[100, 200],
+            calendar="cyber",
+        )
+        make_llm_stub(
+            monkeypatch,
+            by_entry={
+                1: [_ADD],
+                2: [{"type": "MARK_FILED", "deadline_key": _KEY, "party_filing": True}],
+            },
+        )
+        cl = FakeCourtListener(dockets={100: _docket(), 200: _docket()})
+        syncer = CaseSyncer(cl, store)
+        syncer.process_entry(
+            case, 100, _entry(1, "ORDER: response due by 6/4/2026", "2026-05-20")
+        )
+        syncer.ensure_docket_cached(100)
+        syncer.ensure_docket_cached(200)
+        store.conn.execute("UPDATE dockets SET court_id='cand' WHERE docket_id=100")
+        store.conn.execute("UPDATE dockets SET court_id='cadc' WHERE docket_id=200")
+        store.conn.commit()
+        with caplog.at_level(logging.INFO, logger="case_calendar.sync"):
+            syncer.process_entry(case, 200, _entry(2, "RESPONSE by USA", "2026-06-03"))
+        assert self._lines(caplog) == [
+            f"MARK_FILED party_filing=true case=us-v-x key={_KEY!r} entry=2 "
+            "source=extractor — rejected: cross-court"
+        ]
+        assert must(store.get_deadline("us-v-x", _KEY))["filed_entry_ids"] == []
+
+    def test_dateless_deadline_records_no_filing(self, store, monkeypatch, caplog):
+        # A conditional deadline has no due date to tie a filing to, so a
+        # party_filing: true MARK_FILED marks it met without recording one
+        # (it used to record a list the summary never uses, and a second
+        # filing replaced the first).
+        import logging
+
+        cond = {
+            "type": "ADD_DEADLINE",
+            "deadline_key": _KEY,
+            "title": "Government's response",
+            "conditional": True,
+            "notes": "21 days after resolution of the related case",
+        }
+        mark = {"type": "MARK_FILED", "deadline_key": _KEY, "party_filing": True}
+        with caplog.at_level(logging.INFO, logger="case_calendar.sync"):
+            syncer, case = _filing_run(
+                store,
+                monkeypatch,
+                {1: [cond], 2: [mark]},
+                [
+                    _entry(
+                        1, "ORDER: response due 21 days after resolution", "2026-05-20"
+                    ),
+                    _entry(2, "RESPONSE in Opposition by USA", "2026-06-03"),
+                ],
+            )
+        row = must(store.get_deadline("us-v-x", _KEY))
+        assert row["status"] == "met" and row["due_at_utc"] is None
+        assert row["filed_entry_ids"] == [] and row["filed_for_due_at_utc"] is None
+        assert self._lines(caplog) == [
+            f"MARK_FILED party_filing=true case=us-v-x key={_KEY!r} entry=2 "
+            "source=extractor — marking met without recording a filing "
+            "(deadline has no due date)"
+        ]
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger="case_calendar.sync"):
+            syncer._apply_verify_deadline_action(
+                case,
+                100,
+                "America/New_York",
+                row,
+                {"type": "MARK_FILED", "entry_id": 2, "party_filing": True},
+                recent_entries=[{"entry_id": 2}],
+            )
+        assert must(store.get_deadline("us-v-x", _KEY))["filed_entry_ids"] == []
+        assert self._lines(caplog)[0].endswith(
+            "marking met without recording a filing (deadline has no due date)"
+        )
+
+    def test_verify_not_a_filing_still_joins_the_audit_trail(self, store, monkeypatch):
+        # Like the extractor's MARK_FILED, the verify pass adds a valid,
+        # shown entry to source_entry_ids whether or not it is the filing.
+        syncer, case = _filing_run(
+            store,
+            monkeypatch,
+            {1: [_ADD]},
+            [_entry(1, "ORDER: response due by 6/4/2026", "2026-05-20")],
+        )
+        syncer._apply_verify_deadline_action(
+            case,
+            100,
+            "America/New_York",
+            must(store.get_deadline("us-v-x", _KEY)),
+            {"type": "MARK_FILED", "entry_id": 2, "party_filing": False},
+            recent_entries=[{"entry_id": 2}],
+        )
+        row = must(store.get_deadline("us-v-x", _KEY))
+        assert row["source_entry_ids"] == [1, 2]
+        assert row["filed_entry_ids"] == []
 
     def test_reconcile_path_logs_the_line(self, store, monkeypatch, caplog):
         # reconcile_placeholders runs process_entry without sync_case or the

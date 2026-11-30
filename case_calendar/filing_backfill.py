@@ -34,6 +34,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import sqlite3
 from typing import TYPE_CHECKING, Any, Optional
 
 from .deadline_dates import filing_timing
@@ -451,11 +452,14 @@ def backfill_filed_entry_ids(store: "Store") -> int:
 
     A met, non-minor row whose guess is accepted gets [guess] and
     filed_for_due_at_utc = its current due date; every other row gets
-    []. A row whose guess raises — any hand-edited value the guess can't
-    read (a deeply nested ``source_entry_ids``, a year-1 due date, a text
-    ``docket_id``, a BLOB where text belongs, …) — also gets [], with a
-    WARNING naming it: the backfill runs inside ``Store._migrate`` on every
-    open, so one bad row would otherwise stop every command. Idempotent:
+    []. Values the guess can't use give [] — some are simply read as
+    nothing usable (a deeply nested ``source_entry_ids`` decodes to no ids;
+    an integer due date reads as no date), and when reading a row raises
+    (a text ``docket_id``, a BLOB where text belongs, …) the row gets []
+    and a WARNING names it: the backfill runs inside ``Store._migrate`` on
+    every open, so one bad row would otherwise stop every command. A
+    database error is the exception: it aborts the migration (rolled back,
+    rows left NULL) so the next open retries. Idempotent:
     only NULL rows are touched (the UPDATE re-checks, so a row another
     process already filled in is left alone), and none remain after.
     Writes with a direct UPDATE in the caller's transaction, with no stale
@@ -478,8 +482,14 @@ def backfill_filed_entry_ids(store: "Store") -> int:
             eid = guess_filing(store, d)
             if eid is not None:
                 due_for = d.get("due_at_utc")
-        # Deliberately broad: one row's bad data must never stop the store
-        # from opening for every command. Listing the failure shapes lost
+        # A database error (locked, I/O, schema) is about the environment,
+        # not this row: freezing it as [] would make the miss permanent.
+        # Let it abort the migration — the backfill's UPDATEs are rolled
+        # back, leaving the rows NULL — so the next open retries it.
+        except sqlite3.Error:
+            raise
+        # Deliberately broad otherwise: one row's bad data must never stop
+        # the store from opening for every command. Listing the failure shapes lost
         # three times (RecursionError, OverflowError, ValueError, TypeError
         # from different hand-edited columns), so each row is isolated
         # instead and the bad one gets [] with a WARNING.
