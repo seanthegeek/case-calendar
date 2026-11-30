@@ -12,37 +12,67 @@ adheres to [Semantic Versioning][semver].
 
 ### Fixed
 
-- **A met deadline no longer flips back to pending when its entry is read
-  again.** When sync re-read the entry that created a deadline (its text
-  changed because a PDF became available, or a clerk edited it), the same
-  deadline was re-added and the row went from "met" to "pending"; the
-  automatic past-due sweep then marked it "passed". A later order that
-  restates the same due day did the same. Two rules now apply:
+- **Re-reading an older docket entry no longer undoes a later decision
+  about a deadline.** When sync read an entry again (its text changed
+  because a PDF became available, or a clerk edited it), the deadline it set
+  was re-added and written back as "pending": a met deadline became pending
+  and the automatic past-due sweep then marked it "passed", and an older
+  order could move an extended deadline back to its first date, cancel a
+  deadline a later order had reset, or mark a newer obligation met. A later
+  order restating the same due day also reset a met deadline to pending.
 
-  - **A re-read entry that a later entry has superseded changes nothing
-    about the date or status.** When the entry being read again is already
-    one of the deadline's source entries and another of its source entries
-    was filed later, its add, reschedule, cancel, and mark-filed actions
-    leave the due date and status alone, so an older order can no longer
-    move an extended deadline back, re-cancel a deadline a later order
-    reset, or mark a newer obligation met. "Filed later" means a later
-    filing date, or on the same day a higher entry number on the same PACER
-    docket; entries that cannot be ordered that way (same day on different
-    dockets, or missing data) do not supersede each other. If the re-read
-    states the deadline's current day, its title, notes, significance, and
-    type are refreshed; if it states another day, nothing is written,
-    because its notes would describe the replaced date.
-  - **Otherwise a re-added deadline keeps its status when nothing about the
-    due date changed.** "Met" stays met when the court-local due day is
-    unchanged (a new time on that day is saved); "passed" stays passed only
-    when the due time is exactly the same; "cancelled" stays cancelled only
-    when the entry that is re-read did not itself cancel the deadline
-    earlier in the same read and the day is unchanged. A move to another
-    day, a new entry re-setting a cancelled deadline, or one entry that
-    cancels and re-sets the deadline in the same read returns the row to
-    "pending".
+  Each deadline now records its *decider*: the docket entry, or the
+  court-local day of the verify-pass run, that last set its due date or
+  status (a new `deadlines.decided_by` column). Then:
 
-  Hearings have the same behaviour and are left for a follow-up.
+  - **An action from an entry filed before the decider is held.** It
+    changes nothing except adding the entry to the deadline's source
+    entries, so the verify pass sees its text. "Filed before" means an
+    earlier filing date, or, on the same day, a lower entry number on the
+    same PACER docket in the same court. When CourtListener lists one
+    filing under two docket ids of the same PACER docket (same court, day
+    and entry number), the two copies count as one entry. A change made by
+    the verify pass holds actions from entries filed before the day it ran.
+  - **Every other action applies as before, except that a re-added
+    deadline keeps its status when its due date did not change.** "Met"
+    stays met when the court-local due day is the same (a new time on that
+    day is saved), and "passed" stays passed only when the due time is
+    exactly the same. Anything else returns to "pending", including a
+    cancelled deadline that an applied add or reschedule sets again.
+  - **An applied action becomes the decider** when it changes the due date
+    or status, or when it states them (an add, cancel, or mark-filed, or a
+    reschedule that gives a date) and its entry is known to be filed after
+    the current decider, or the current decider is unknown. A reschedule
+    without a date never becomes the decider.
+
+  Limits:
+
+  - An action from an entry that cannot be ordered against the decider
+    applies, so it can still move a deadline back. That covers same-day
+    entries on different PACER dockets, a same-day pair where either entry
+    has no entry number (624 of the 3,738 entries in the maintainer's store
+    have none), an entry with no filing date or a decider entry no longer
+    in the store, and an entry filed on the day the verify pass ran.
+  - Existing deadlines get a one-time guess when the store is first opened
+    with this version, and keep it: a deadline with a verify-pass line in
+    its audit notes gets the UTC day it was last updated, which is no
+    earlier than the run, so it also holds entries filed between the run
+    and that day; otherwise the source entry filed after all its other
+    source entries (the lowest entry id when that filing is listed under
+    two docket ids); otherwise `unknown`, under which every action applies
+    until one becomes the decider. In the maintainer's store that gave 27
+    verify days, 480 entries, and 2 unknown, of 509 deadlines; both unknown
+    rows have an entry with no entry number on their latest filing day.
+  - A held entry writes nothing, not even its notes. An entry that is not
+    held, including the decider's own re-read, rewrites the notes as
+    before, even over notes from a later entry that set neither the date
+    nor the status.
+  - Hearings have the same behaviour and are left for a follow-up.
+
+  **Back up the store before upgrading:** the column is added and filled
+  the first time the new version opens the store. Stop `sync` and `serve`,
+  then run `sqlite3 data/case-calendar.sqlite "PRAGMA wal_checkpoint(TRUNCATE)"`
+  and copy the file, or copy the `-wal` and `-shm` files along with it.
 
 - **Reconcile tests no longer depend on today's date.** Two
   `TestReconcilePendingDocuments` tests compared a "last checked" time

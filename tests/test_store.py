@@ -1174,6 +1174,39 @@ class TestDeadlines:
         assert rows[0]["source_entry_ids"] == [1]
         assert rows[0]["status"] == "pending"
 
+    def test_new_row_without_a_decider_is_unknown(self, store: Store):
+        store.upsert_deadline(_deadline())
+        assert (
+            must(store.get_deadline("anthropic-v-dow", "govt-response-mtd"))[
+                "decided_by"
+            ]
+            == "unknown"
+        )
+
+    def test_missing_or_none_decider_keeps_the_stored_value(self, store: Store):
+        store.upsert_deadline(_deadline(decided_by="entry:5"))
+        store.upsert_deadline(_deadline(title="Renamed"))
+        store.upsert_deadline(_deadline(title="Renamed again", decided_by=None))
+        d = must(store.get_deadline("anthropic-v-dow", "govt-response-mtd"))
+        assert d["title"] == "Renamed again"
+        assert d["decided_by"] == "entry:5"
+        store.upsert_deadline(_deadline(decided_by="verify:2026-06-01"))
+        d = must(store.get_deadline("anthropic-v-dow", "govt-response-mtd"))
+        assert d["decided_by"] == "verify:2026-06-01"
+
+    @pytest.mark.parametrize(
+        "value", ["garbage", "entry:0", "entry:9223372036854775808", 7, b"entry:5"]
+    )
+    def test_decider_that_does_not_parse_is_stored_as_unknown(
+        self, store: Store, value
+    ):
+        store.upsert_deadline(_deadline(decided_by="entry:5"))
+        store.upsert_deadline(_deadline(decided_by=value))
+        row = store.conn.execute(
+            "SELECT decided_by, typeof(decided_by) AS t FROM deadlines"
+        ).fetchone()
+        assert (row["decided_by"], row["t"]) == ("unknown", "text")
+
     def test_upsert_overwrites_due_at_utc(self, store: Store):
         store.upsert_deadline(_deadline())
         store.upsert_deadline(

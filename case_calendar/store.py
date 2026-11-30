@@ -31,27 +31,16 @@ import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Optional, TypedDict
+from typing import Any, Iterable, Iterator, Optional
 from zoneinfo import ZoneInfo
 
+from .deadline_decider import (
+    EntryFilingOrder,
+    backfill_decided_by,
+    normalize_decider,
+)
+
 log = logging.getLogger(__name__)
-
-
-class EntryFilingOrder(TypedDict):
-    """Where one docket entry sits in the court's filing order.
-
-    ``date_filed`` is the court's filing date (``YYYY-MM-DD``) and
-    ``entry_number`` the PACER docket position ("[65]"), which is only
-    comparable between entries of the same PACER docket — the same
-    ``docket_id``, or the same ``docket_number`` and ``court_id`` when
-    CourtListener split one PACER docket across several docket ids.
-    """
-
-    docket_id: int
-    entry_number: Optional[int]
-    date_filed: Optional[str]
-    docket_number: Optional[str]
-    court_id: Optional[str]
 
 
 def compact_recap_documents(entry: dict[str, Any]) -> list[dict[str, Any]]:
@@ -181,6 +170,7 @@ CREATE TABLE IF NOT EXISTS deadlines (
     docket_id INTEGER,            -- docket whose entry most recently updated this row
     source_entry_ids TEXT NOT NULL, -- JSON list of entry IDs
     last_updated TEXT NOT NULL,
+    decided_by TEXT,              -- what last set the date or status: entry:<id> | verify:<YYYY-MM-DD> | unknown (see deadline_decider)
     PRIMARY KEY (case_id, deadline_key)
 );
 
@@ -318,6 +308,23 @@ class Store:
         # can use this connection from worker threads. We serialize callers
         # explicitly — see WebhookServer.process_locked.
         self.conn = sqlite3.connect(self.path, check_same_thread=False)
+        try:
+            self._open()
+        except BaseException:
+            # A failed open — a file that isn't a database (the PRAGMAs
+            # fail), or an error while migrating (for example the one-time
+            # decided_by backfill's UPDATE) — must not leave the connection
+            # open: roll back the half-done migration so the next open
+            # retries it, always close the connection, and let the error
+            # reach the caller unchanged.
+            try:
+                self.conn.rollback()
+            finally:
+                self.conn.close()
+            raise
+
+    def _open(self) -> None:
+        """Set up the connection and bring the schema up to date."""
         self.conn.row_factory = sqlite3.Row
         # WAL + a small busy_timeout let the polling `sync` process and the
         # long-running `serve` process safely share the same DB file. Without
@@ -356,6 +363,11 @@ class Store:
             ("deadlines", "m365_event_id", "TEXT"),
             ("hearings", "audit_notes", "TEXT"),
             ("deadlines", "audit_notes", "TEXT"),
+            # What last set the row's date or status (deadline_decider).
+            # Rows written before the column existed get their value from
+            # the one-time backfill at the end of _migrate, so no row stays
+            # NULL.
+            ("deadlines", "decided_by", "TEXT"),
             ("case_summaries", "stale", "INTEGER NOT NULL DEFAULT 0"),
             ("case_summaries", "stale_since", "TEXT"),
             # Which version of the summary-relevance rules this docket's
@@ -402,6 +414,14 @@ class Store:
         # logical PACER docket. Non-destructive — the old table is renamed
         # to case_summaries_pre_group_migration as a rollback escape hatch.
         self._migrate_case_summaries_to_group_key()
+        # Give every deadline row without a decided_by value (rows from
+        # before the column existed) its one-time value. Only NULL rows are
+        # touched and none remain after, so this is a single SELECT on
+        # every later open.
+        if self.conn.execute(
+            "SELECT 1 FROM deadlines WHERE decided_by IS NULL LIMIT 1"
+        ).fetchone():
+            backfill_decided_by(self)
 
     def _migrate_audit_segments(self) -> None:
         """Split existing [verify-pass] / [dedupe] paragraphs out of `notes`
@@ -1616,9 +1636,19 @@ class Store:
         return self._row_to_deadline(row) if row else None
 
     def upsert_deadline(self, d: dict[str, Any]) -> None:
+        """Insert or update one deadline row.
+
+        ``decided_by`` (see ``deadline_decider``) is stored in its normal
+        form — a value that does not parse is stored as ``unknown``. When
+        ``d`` has no ``decided_by`` (or None), an existing row keeps its
+        stored value and a new row gets ``unknown``.
+        """
         # Mirror of upsert_hearing: read the prior row so a posture change
         # (new deadline / status change / reschedule) flags the summary
         # stale while a metadata-only re-save does not.
+        decided_by = d.get("decided_by")
+        if decided_by is not None:
+            decided_by = normalize_decider(decided_by)
         prior = self.conn.execute(
             "SELECT status, due_at_utc, docket_id FROM deadlines "
             "WHERE case_id=? AND deadline_key=?",
@@ -1629,8 +1659,8 @@ class Store:
             INSERT INTO deadlines
             (case_id, deadline_key, title, due_at_utc, timezone, notes, audit_notes,
              status, significance, deadline_type, gcal_event_id,
-             docket_id, source_entry_ids, last_updated)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             docket_id, source_entry_ids, last_updated, decided_by)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 'unknown'))
             ON CONFLICT(case_id, deadline_key) DO UPDATE SET
               title=excluded.title,
               due_at_utc=excluded.due_at_utc,
@@ -1643,7 +1673,8 @@ class Store:
               gcal_event_id=COALESCE(excluded.gcal_event_id, deadlines.gcal_event_id),
               docket_id=COALESCE(excluded.docket_id, deadlines.docket_id),
               source_entry_ids=excluded.source_entry_ids,
-              last_updated=excluded.last_updated
+              last_updated=excluded.last_updated,
+              decided_by=COALESCE(?, deadlines.decided_by)
             """,
             (
                 d["case_id"],
@@ -1660,6 +1691,10 @@ class Store:
                 d.get("docket_id"),
                 json.dumps(d.get("source_entry_ids", [])),
                 _now(),
+                # Passed twice: once for a new row (unknown when None), once
+                # for the conflict update (None keeps the stored value).
+                decided_by,
+                decided_by,
             ),
         )
         if (

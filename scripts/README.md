@@ -36,6 +36,14 @@ previously-vague entry as several specific events, so reprocessing can leave
 duplicate rows that need manual cleanup. For a significance-only reclassify
 (which can't create duplicates), use `classify_significance.py` instead.
 
+Deadlines are protected from older entries: each deadline records the entry
+(or the verify-pass day) that last set its date or status, and a reprocessed
+entry filed before that one changes nothing on the deadline except adding
+itself to its source entries. The script's output then shows an INFO line
+starting `holding deadline action filed before the decider`, naming the
+deadline and its decider. To change that deadline, reprocess the decider
+entry (the id after `decided_by=entry:`) instead.
+
 ### `classify_significance.py`
 
 Classify the `major` / `minor` significance of stored hearings with a focused
