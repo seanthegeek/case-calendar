@@ -3416,6 +3416,593 @@ class TestDeadlineExtraction:
             assert call["known_deadlines"] == []
 
 
+class TestDeadlineStatusOnReadd:
+    """An ADD / RESCHEDULE action that lands on an existing deadline row must
+    not undo what the docket already settled. Before the fix the row was
+    always written back as 'pending', so re-reading the entry that created a
+    met deadline (its text changed once a PDF arrived, or a clerk edited it)
+    flipped the row from met to pending, and the auto-mark-passed sweep later
+    turned it 'passed'."""
+
+    KEY = "reply-mtd"
+
+    @staticmethod
+    def _add(date="2026-05-31", **extra):
+        return {
+            "type": "ADD_DEADLINE",
+            "deadline_key": "reply-mtd",
+            "title": "Reply ISO MTD",
+            "local_date": date,
+            **extra,
+        }
+
+    def _row(self, store):
+        rows = store.get_deadlines("us-v-x")
+        assert len(rows) == 1
+        return rows[0]
+
+    def _fresh_summary(self, store):
+        d = _docket()
+        store.upsert_docket_meta(
+            100,
+            {
+                "court_id": d["court_id"],
+                "docket_number": d["docket_number"],
+                "case_name": d["case_name"],
+                "absolute_url": d["absolute_url"],
+            },
+        )
+        group = (d["docket_number"], d["court_id"])
+        store.upsert_case_summary("us-v-x", *group, summary="s", model="m")
+        assert store.is_summary_stale("us-v-x", *group) is False
+        return group
+
+    def _seed_met(self, store, case, monkeypatch, entry2_actions=None):
+        make_llm_stub(
+            monkeypatch,
+            by_entry={
+                1: [self._add()],
+                2: [{"type": "MARK_FILED", "deadline_key": self.KEY}],
+                **({3: entry2_actions} if entry2_actions else {}),
+            },
+        )
+        syncer = CaseSyncer(FakeCourtListener(dockets={100: _docket()}), store)
+        syncer.process_entry(case, 100, _entry(1, "ORDER: reply due by 5/31/2026"))
+        syncer.process_entry(case, 100, _entry(2, "REPLY brief filed by Plaintiff"))
+        assert self._row(store)["status"] == "met"
+        return syncer
+
+    def test_reread_of_creating_entry_keeps_met_and_summary_fresh(
+        self, store, case, monkeypatch
+    ):
+        syncer = self._seed_met(store, case, monkeypatch)
+        group = self._fresh_summary(store)
+        # Same entry id, changed text (a PDF became available): new
+        # fingerprint, so the entry is processed again.
+        syncer.process_entry(
+            case, 100, _entry(1, "ORDER: reply due by 5/31/2026 (full text)")
+        )
+        assert self._row(store)["status"] == "met"
+        assert store.is_summary_stale("us-v-x", *group) is False
+
+    def test_extension_to_a_new_day_reopens_to_pending(self, store, case, monkeypatch):
+        syncer = self._seed_met(
+            store,
+            case,
+            monkeypatch,
+            entry2_actions=[
+                {
+                    "type": "RESCHEDULE_DEADLINE",
+                    "deadline_key": self.KEY,
+                    "local_date": "2026-06-14",
+                }
+            ],
+        )
+        syncer.process_entry(
+            case, 100, _entry(3, "ORDER: extension granted to 6/14/2026")
+        )
+        d = self._row(store)
+        assert d["status"] == "pending"
+        assert d["due_at_utc"] == "2026-06-14T20:00:00+00:00"
+
+    def test_cancel_then_add_in_one_entry_ends_pending(self, store, case, monkeypatch):
+        # One new entry vacates the deadline and sets it again for the same
+        # day. The CANCEL puts the entry in source_entry_ids first, so the
+        # ADD must not read that as "the same entry is re-read".
+        make_llm_stub(
+            monkeypatch,
+            by_entry={
+                1: [self._add()],
+                2: [
+                    {"type": "CANCEL_DEADLINE", "deadline_key": self.KEY},
+                    self._add(),
+                ],
+            },
+        )
+        syncer = CaseSyncer(FakeCourtListener(dockets={100: _docket()}), store)
+        syncer.process_entry(case, 100, _entry(1, "ORDER: reply due by 5/31/2026"))
+        syncer.process_entry(case, 100, _entry(2, "ORDER: vacated and reset 5/31"))
+        assert self._row(store)["status"] == "pending"
+
+    def test_cancelled_row_readded_goes_pending(self, store, case, monkeypatch):
+        make_llm_stub(
+            monkeypatch,
+            by_entry={
+                1: [self._add()],
+                2: [{"type": "CANCEL_DEADLINE", "deadline_key": self.KEY}],
+            },
+        )
+        syncer = CaseSyncer(FakeCourtListener(dockets={100: _docket()}), store)
+        syncer.process_entry(case, 100, _entry(1, "ORDER: reply due by 5/31/2026"))
+        syncer.process_entry(case, 100, _entry(2, "ORDER: reply deadline vacated"))
+        assert self._row(store)["status"] == "cancelled"
+        # Re-read of the creating entry returns the row to pending (main's
+        # behaviour for a cancelled row).
+        syncer.process_entry(
+            case, 100, _entry(1, "ORDER: reply due by 5/31/2026 (full text)")
+        )
+        assert self._row(store)["status"] == "pending"
+
+    def test_met_row_compares_days_in_stored_timezone_not_utc(
+        self, store, case, monkeypatch
+    ):
+        # 23:30 New York on 5/31 is 03:30 UTC on 6/1: the UTC day differs
+        # from the court-local day, so a UTC comparison would reopen the row.
+        late = {"local_time": "23:30"}
+        make_llm_stub(
+            monkeypatch,
+            by_entry={
+                1: [self._add(**late)],
+                2: [{"type": "MARK_FILED", "deadline_key": self.KEY}],
+                # Same local day, default 16:00 (20:00 UTC on 5/31).
+                3: [self._add()],
+            },
+        )
+        syncer = CaseSyncer(FakeCourtListener(dockets={100: _docket()}), store)
+        syncer.process_entry(case, 100, _entry(1, "ORDER: reply due 5/31 11:30 PM"))
+        syncer.process_entry(case, 100, _entry(2, "REPLY brief filed by Plaintiff"))
+        assert self._row(store)["due_at_utc"] == "2026-06-01T03:30:00+00:00"
+        syncer.process_entry(case, 100, _entry(3, "ORDER: reply still due 5/31"))
+        d = self._row(store)
+        assert d["status"] == "met"
+        assert d["due_at_utc"] == "2026-05-31T20:00:00+00:00"
+
+    def test_passed_row_with_time_only_change_goes_pending(
+        self, store, case, monkeypatch
+    ):
+        make_llm_stub(
+            monkeypatch,
+            by_entry={
+                1: [self._add("2020-05-31")],
+                2: [self._add("2020-05-31", local_time="09:00")],
+            },
+        )
+        syncer = CaseSyncer(FakeCourtListener(dockets={100: _docket()}), store)
+        syncer.process_entry(case, 100, _entry(1, "ORDER: reply due by 5/31/2020"))
+        syncer._auto_mark_passed_stale("us-v-x")
+        assert self._row(store)["status"] == "passed"
+        syncer.process_entry(case, 100, _entry(2, "ORDER: reply due 5/31/2020 9 AM"))
+        assert self._row(store)["status"] == "pending"
+
+    def test_dateless_reschedule_on_met_row_keeps_met(self, store, case, monkeypatch):
+        syncer = self._seed_met(
+            store,
+            case,
+            monkeypatch,
+            entry2_actions=[{"type": "RESCHEDULE_DEADLINE", "deadline_key": self.KEY}],
+        )
+        before = self._row(store)["due_at_utc"]
+        syncer.process_entry(case, 100, _entry(3, "ORDER: reply deadline unchanged"))
+        d = self._row(store)
+        assert d["status"] == "met"
+        assert d["due_at_utc"] == before
+
+    def test_dateless_reschedule_with_unreadable_timezone_does_not_raise(
+        self, store, case, monkeypatch
+    ):
+        syncer = self._seed_met(
+            store,
+            case,
+            monkeypatch,
+            entry2_actions=[{"type": "RESCHEDULE_DEADLINE", "deadline_key": self.KEY}],
+        )
+        store.upsert_deadline(dict(self._row(store), timezone="Not/AZone"))
+        syncer.process_entry(case, 100, _entry(3, "ORDER: reply deadline unchanged"))
+        assert self._row(store)["status"] == "met"
+
+    def test_unreadable_timezone_falls_back_to_utc_day(self):
+        from case_calendar.sync import _status_after_readd
+
+        row = {
+            "status": "met",
+            "due_at_utc": "2026-05-31T20:00:00+00:00",
+            "timezone": "Not/AZone",
+        }
+        # Same UTC day: stays met. Different UTC day: pending.
+        assert _status_after_readd(row, "2026-05-31T09:00:00+00:00") == "met"
+        assert _status_after_readd(row, "2026-06-01T09:00:00+00:00") == "pending"
+
+    def test_passed_row_with_identical_readd_stays_passed(
+        self, store, case, monkeypatch
+    ):
+        make_llm_stub(monkeypatch, by_entry={1: [self._add("2020-05-31")]})
+        syncer = CaseSyncer(FakeCourtListener(dockets={100: _docket()}), store)
+        syncer.process_entry(case, 100, _entry(1, "ORDER: reply due by 5/31/2020"))
+        assert syncer._auto_mark_passed_stale("us-v-x") == 1
+        assert self._row(store)["status"] == "passed"
+        group = self._fresh_summary(store)
+        syncer.process_entry(
+            case, 100, _entry(1, "ORDER: reply due by 5/31/2020 (full text)")
+        )
+        assert self._row(store)["status"] == "passed"
+        assert store.is_summary_stale("us-v-x", *group) is False
+
+    def test_passed_row_moved_to_a_new_day_goes_pending(self, store, case, monkeypatch):
+        make_llm_stub(
+            monkeypatch,
+            by_entry={
+                1: [self._add("2020-05-31")],
+                2: [self._add("2020-06-30")],
+            },
+        )
+        syncer = CaseSyncer(FakeCourtListener(dockets={100: _docket()}), store)
+        syncer.process_entry(case, 100, _entry(1, "ORDER: reply due by 5/31/2020"))
+        syncer._auto_mark_passed_stale("us-v-x")
+        syncer.process_entry(case, 100, _entry(2, "ORDER: reply due by 6/30/2020"))
+        assert self._row(store)["status"] == "pending"
+
+    def test_time_only_change_on_met_row_keeps_met_with_new_time(
+        self, store, case, monkeypatch
+    ):
+        syncer = self._seed_met(
+            store,
+            case,
+            monkeypatch,
+            entry2_actions=[
+                {
+                    "type": "RESCHEDULE_DEADLINE",
+                    "deadline_key": self.KEY,
+                    "local_date": "2026-05-31",
+                    "local_time": "09:00",
+                }
+            ],
+        )
+        syncer.process_entry(
+            case, 100, _entry(3, "ORDER: reply due by 5/31/2026 at 9:00 AM")
+        )
+        d = self._row(store)
+        assert d["status"] == "met"
+        # 9:00 EDT = 13:00 UTC
+        assert d["due_at_utc"] == "2026-05-31T13:00:00+00:00"
+
+    def test_restating_reschedule_from_new_entry_keeps_met(
+        self, store, case, monkeypatch
+    ):
+        # The us-v-ding shape: a later order restates the same date and the
+        # extractor's UPDATE_DETAILS is coerced to RESCHEDULE_DEADLINE.
+        syncer = self._seed_met(
+            store,
+            case,
+            monkeypatch,
+            entry2_actions=[
+                {
+                    "type": "RESCHEDULE_DEADLINE",
+                    "deadline_key": self.KEY,
+                    "local_date": "2026-05-31",
+                }
+            ],
+        )
+        syncer.process_entry(
+            case, 100, _entry(3, "ORDER: reply remains due by 5/31/2026")
+        )
+        d = self._row(store)
+        assert d["status"] == "met"
+        assert set(d["source_entry_ids"]) == {1, 2, 3}
+
+    def test_conditional_row_with_dateless_readd_keeps_status(
+        self, store, case, monkeypatch
+    ):
+        cond = {
+            "type": "ADD_DEADLINE",
+            "deadline_key": self.KEY,
+            "title": "Reply ISO MTD",
+            "conditional": True,
+            "notes": "due 21 days after the related case resolves",
+        }
+        make_llm_stub(
+            monkeypatch,
+            by_entry={
+                1: [cond],
+                2: [{"type": "MARK_FILED", "deadline_key": self.KEY}],
+            },
+        )
+        syncer = CaseSyncer(FakeCourtListener(dockets={100: _docket()}), store)
+        syncer.process_entry(case, 100, _entry(1, "ORDER: reply due 21 days after X"))
+        syncer.process_entry(case, 100, _entry(2, "REPLY brief filed by Plaintiff"))
+        assert self._row(store)["status"] == "met"
+        syncer.process_entry(
+            case, 100, _entry(1, "ORDER: reply due 21 days after X (full text)")
+        )
+        d = self._row(store)
+        assert d["status"] == "met"
+        assert d["due_at_utc"] is None
+
+    def test_dated_row_readded_as_conditional_counts_as_changed(
+        self, store, case, monkeypatch
+    ):
+        syncer = self._seed_met(
+            store,
+            case,
+            monkeypatch,
+            entry2_actions=[
+                {
+                    "type": "ADD_DEADLINE",
+                    "deadline_key": self.KEY,
+                    "conditional": True,
+                    "notes": "now runs from a future event",
+                }
+            ],
+        )
+        syncer.process_entry(case, 100, _entry(3, "ORDER: reply date vacated, TBD"))
+        d = self._row(store)
+        assert d["status"] == "pending"
+        assert d["due_at_utc"] is None
+
+
+class TestHearingStatusOnReadd:
+    """An ADD / RESCHEDULE / UPDATE_DETAILS action that lands on an existing
+    hearing row must not undo what the docket already settled. Before the fix
+    the row was always written back as 'scheduled', so re-reading the entry
+    that set a hearing that has since been held flipped it from held back to
+    scheduled."""
+
+    KEY = "motion-hearing"
+
+    @staticmethod
+    def _add(date="2026-06-10", **extra):
+        return {
+            "type": "ADD_HEARING",
+            "hearing_key": "motion-hearing",
+            "hearing_type": "motion_hearing",
+            "title": "Motion Hearing",
+            "local_date": date,
+            "local_time": "10:00",
+            **extra,
+        }
+
+    def _row(self, store):
+        rows = store.get_hearings("us-v-x")
+        assert len(rows) == 1
+        return rows[0]
+
+    def _seed_held(self, store, case, monkeypatch, later=None, add=None):
+        make_llm_stub(
+            monkeypatch,
+            by_entry={
+                1: [add or self._add()],
+                2: [{"type": "MARK_HELD", "hearing_key": self.KEY}],
+                **({3: later} if later else {}),
+            },
+        )
+        syncer = CaseSyncer(FakeCourtListener(dockets={100: _docket()}), store)
+        syncer.process_entry(case, 100, _entry(1, "ORDER: hearing set 6/10/2026"))
+        syncer.process_entry(case, 100, _entry(2, "MINUTE ENTRY: hearing held"))
+        assert self._row(store)["status"] == "held"
+        return syncer
+
+    def test_reread_of_creating_entry_keeps_held(
+        self, store, case, monkeypatch, caplog
+    ):
+        syncer = self._seed_held(store, case, monkeypatch)
+        with caplog.at_level("INFO", logger="case_calendar.sync"):
+            syncer.process_entry(
+                case, 100, _entry(1, "ORDER: hearing set 6/10/2026 (full text)")
+            )
+        assert self._row(store)["status"] == "held"
+        assert "keeping hearing status 'held'" in caplog.text
+
+    def test_restating_reschedule_from_new_entry_keeps_held(
+        self, store, case, monkeypatch
+    ):
+        syncer = self._seed_held(
+            store,
+            case,
+            monkeypatch,
+            later=[dict(self._add(), type="RESCHEDULE_HEARING")],
+        )
+        syncer.process_entry(case, 100, _entry(3, "ORDER: hearing remains 6/10"))
+        h = self._row(store)
+        assert h["status"] == "held"
+        assert set(h["source_entry_ids"]) == {1, 2, 3}
+
+    def test_time_only_change_keeps_held_with_new_time(self, store, case, monkeypatch):
+        syncer = self._seed_held(
+            store,
+            case,
+            monkeypatch,
+            later=[dict(self._add(local_time="14:00"), type="RESCHEDULE_HEARING")],
+        )
+        syncer.process_entry(case, 100, _entry(3, "ORDER: hearing now at 2 PM"))
+        h = self._row(store)
+        assert h["status"] == "held"
+        # 14:00 EDT = 18:00 UTC
+        assert h["starts_at_utc"] == "2026-06-10T18:00:00+00:00"
+
+    def test_update_details_keeps_held_and_updates_details(
+        self, store, case, monkeypatch
+    ):
+        syncer = self._seed_held(
+            store,
+            case,
+            monkeypatch,
+            later=[
+                {
+                    "type": "UPDATE_DETAILS",
+                    "hearing_key": self.KEY,
+                    "location": "Courtroom 12",
+                    "dial_in": "555-0100",
+                }
+            ],
+        )
+        syncer.process_entry(
+            case, 100, _entry(3, "NOTICE: hearing courtroom corrected")
+        )
+        h = self._row(store)
+        assert h["status"] == "held"
+        assert h["location"] == "Courtroom 12"
+        assert h["dial_in"] == "555-0100"
+
+    def test_update_details_that_moves_to_a_new_day_goes_scheduled(
+        self, store, case, monkeypatch
+    ):
+        syncer = self._seed_held(
+            store,
+            case,
+            monkeypatch,
+            later=[dict(self._add("2026-06-24"), type="UPDATE_DETAILS")],
+        )
+        syncer.process_entry(case, 100, _entry(3, "NOTICE: hearing now 6/24"))
+        assert self._row(store)["status"] == "scheduled"
+
+    def test_unchanged_start_skips_the_day_lookup(self, monkeypatch):
+        import case_calendar.sync as sync_mod
+        from case_calendar.sync import _hearing_status_after_update
+
+        def boom(*_a, **_k):
+            raise AssertionError("day lookup should be skipped")
+
+        monkeypatch.setattr(sync_mod, "_local_day", boom)
+        row = {"status": "held", "starts_at_utc": "2026-06-10T14:00:00+00:00"}
+        assert (
+            _hearing_status_after_update(
+                row, "2026-06-10T14:00:00+00:00", "UPDATE_DETAILS"
+            )
+            == "held"
+        )
+
+    def test_move_to_a_new_day_goes_scheduled(self, store, case, monkeypatch):
+        syncer = self._seed_held(
+            store,
+            case,
+            monkeypatch,
+            later=[dict(self._add("2026-06-24"), type="RESCHEDULE_HEARING")],
+        )
+        syncer.process_entry(case, 100, _entry(3, "ORDER: hearing reset to 6/24"))
+        h = self._row(store)
+        assert h["status"] == "scheduled"
+        assert h["starts_at_utc"] == "2026-06-24T14:00:00+00:00"
+
+    def test_day_comparison_uses_stored_timezone_not_utc(
+        self, store, case, monkeypatch
+    ):
+        # 21:30 New York on 6/10 is 01:30 UTC on 6/11. The restatement at
+        # 10:00 is 14:00 UTC on 6/10: a different UTC day, the same court day.
+        syncer = self._seed_held(
+            store,
+            case,
+            monkeypatch,
+            add=self._add(local_time="21:30"),
+            later=[dict(self._add(), type="RESCHEDULE_HEARING")],
+        )
+        assert self._row(store)["starts_at_utc"] == "2026-06-11T01:30:00+00:00"
+        syncer.process_entry(case, 100, _entry(3, "ORDER: hearing still 6/10"))
+        h = self._row(store)
+        assert h["status"] == "held"
+        assert h["starts_at_utc"] == "2026-06-10T14:00:00+00:00"
+
+    def test_dateless_reschedule_with_unreadable_timezone_does_not_raise(
+        self, store, case, monkeypatch
+    ):
+        syncer = self._seed_held(
+            store,
+            case,
+            monkeypatch,
+            later=[{"type": "RESCHEDULE_HEARING", "hearing_key": self.KEY}],
+        )
+        store.upsert_hearing(dict(self._row(store), timezone="Not/AZone"))
+        syncer.process_entry(case, 100, _entry(3, "ORDER: hearing unchanged"))
+        assert self._row(store)["status"] == "held"
+
+    def test_unreadable_timezone_falls_back_to_utc_day(self):
+        from case_calendar.sync import _hearing_status_after_update
+
+        row = {
+            "status": "held",
+            "starts_at_utc": "2026-06-10T14:00:00+00:00",
+            "timezone": "Not/AZone",
+        }
+        # Same UTC day: stays held. Different UTC day: scheduled.
+        same = "2026-06-10T09:00:00+00:00"
+        other = "2026-06-11T09:00:00+00:00"
+        assert _hearing_status_after_update(row, same, "RESCHEDULE_HEARING") == "held"
+        assert (
+            _hearing_status_after_update(row, other, "RESCHEDULE_HEARING")
+            == "scheduled"
+        )
+
+    def test_cancelled_hearing_revived_by_add_or_reschedule(
+        self, store, case, monkeypatch
+    ):
+        make_llm_stub(
+            monkeypatch,
+            by_entry={
+                1: [self._add()],
+                2: [{"type": "CANCEL_HEARING", "hearing_key": self.KEY}],
+                3: [dict(self._add(), type="RESCHEDULE_HEARING")],
+            },
+        )
+        syncer = CaseSyncer(FakeCourtListener(dockets={100: _docket()}), store)
+        syncer.process_entry(case, 100, _entry(1, "ORDER: hearing set 6/10/2026"))
+        syncer.process_entry(case, 100, _entry(2, "ORDER: hearing vacated"))
+        assert self._row(store)["status"] == "cancelled"
+        syncer.process_entry(case, 100, _entry(3, "ORDER: hearing reset 6/10"))
+        assert self._row(store)["status"] == "scheduled"
+        # Re-read of the creating ADD also revives a cancelled row.
+        syncer.process_entry(case, 100, _entry(2, "ORDER: hearing vacated (full text)"))
+        assert self._row(store)["status"] == "cancelled"
+        syncer.process_entry(
+            case, 100, _entry(1, "ORDER: hearing set 6/10/2026 (full text)")
+        )
+        assert self._row(store)["status"] == "scheduled"
+
+    def test_update_details_keeps_cancelled_hearing_cancelled(
+        self, store, case, monkeypatch
+    ):
+        make_llm_stub(
+            monkeypatch,
+            by_entry={
+                1: [self._add()],
+                2: [{"type": "CANCEL_HEARING", "hearing_key": self.KEY}],
+                3: [
+                    {
+                        "type": "UPDATE_DETAILS",
+                        "hearing_key": self.KEY,
+                        "location": "Courtroom 12",
+                    }
+                ],
+            },
+        )
+        syncer = CaseSyncer(FakeCourtListener(dockets={100: _docket()}), store)
+        syncer.process_entry(case, 100, _entry(1, "ORDER: hearing set 6/10/2026"))
+        syncer.process_entry(case, 100, _entry(2, "ORDER: hearing vacated"))
+        syncer.process_entry(
+            case, 100, _entry(3, "NOTICE: hearing courtroom corrected")
+        )
+        h = self._row(store)
+        assert h["status"] == "cancelled"
+        assert h["location"] == "Courtroom 12"
+
+    def test_scheduled_row_stays_scheduled(self, store, case, monkeypatch):
+        make_llm_stub(
+            monkeypatch,
+            by_entry={1: [self._add()], 2: [dict(self._add(), type="UPDATE_DETAILS")]},
+        )
+        syncer = CaseSyncer(FakeCourtListener(dockets={100: _docket()}), store)
+        syncer.process_entry(case, 100, _entry(1, "ORDER: hearing set 6/10/2026"))
+        syncer.process_entry(case, 100, _entry(2, "NOTICE: hearing details"))
+        assert self._row(store)["status"] == "scheduled"
+
+
 class TestConditionalDeadline:
     """Deadlines relative to an unknown future event must NOT estimate a
     calendar date. The extractor LLM emits ADD_DEADLINE with
@@ -6634,9 +7221,21 @@ class TestReconcilePendingDocuments:
             ],
         }
 
+    # The store stamps processed_at ("last checked") from its own clock, and
+    # the backoff compares it with the run's ``now``. Both are pinned so the
+    # tests don't depend on today's date: with the real clock, an entry filed
+    # 2026-09-25 and first stored "today" waits as long as it has been since
+    # filing, which outgrew the fixed 2027-01-01 run in mid-November 2026.
+    STORED_AT = "2026-09-26T12:00:00+00:00"  # first stored 36h after filing
+    RUN_AT = datetime(2027, 1, 1, tzinfo=timezone.utc)  # long past the backoff
+
+    def _freeze_store_clock(self, monkeypatch, iso):
+        monkeypatch.setattr(store_mod, "_now", lambda: iso)
+
     def _seed(self, store, case, monkeypatch):
         # One sync stores the opinion entry (unavailable) and caches the
         # docket meta; then a summary row exists and is fresh.
+        self._freeze_store_clock(monkeypatch, self.STORED_AT)
         make_llm_stub(monkeypatch, by_entry={})
         cl = FakeCourtListener(
             dockets={100: _docket()},
@@ -6658,6 +7257,7 @@ class TestReconcilePendingDocuments:
         self, store, case, monkeypatch
     ):
         self._seed(store, case, monkeypatch)
+        self._freeze_store_clock(monkeypatch, self.RUN_AT.isoformat())
         cl = FakeCourtListener(
             dockets={100: _docket()}, entry_by_id={77: self._entry(available=True)}
         )
@@ -6665,7 +7265,7 @@ class TestReconcilePendingDocuments:
             case,
             filed_after="2026-10-01",
             document_filed_after="2026-07-01",
-            now=datetime(2027, 1, 1, tzinfo=timezone.utc),
+            now=self.RUN_AT,
         )
         assert stats["checked"] == 1
         assert [c for c in cl.calls if c[0] == "docket_entry"] == [("docket_entry", 77)]
@@ -6679,7 +7279,10 @@ class TestReconcilePendingDocuments:
         self._seed(store, case, monkeypatch)
         cl = FakeCourtListener(dockets={100: _docket()})
         stats = CaseSyncer(cl, store).reconcile_placeholders(
-            case, filed_after="2026-10-01", document_filed_after="2026-07-01"
+            case,
+            filed_after="2026-10-01",
+            document_filed_after="2026-07-01",
+            now=datetime(2026, 9, 26, 13, tzinfo=timezone.utc),  # an hour later
         )
         assert stats["checked"] == 0
         assert [c for c in cl.calls if c[0] == "docket_entry"] == []
@@ -6691,16 +7294,19 @@ class TestReconcilePendingDocuments:
             dockets={100: _docket()}, entry_by_id={77: self._entry(available=False)}
         )
         syncer = CaseSyncer(cl, store)
-        due = datetime(2027, 1, 1, tzinfo=timezone.utc)
+        self._freeze_store_clock(monkeypatch, self.RUN_AT.isoformat())
         stats = syncer.reconcile_placeholders(
-            case, filed_after="2026-10-01", document_filed_after="2026-07-01", now=due
+            case,
+            filed_after="2026-10-01",
+            document_filed_after="2026-07-01",
+            now=self.RUN_AT,
         )
         assert stats["checked"] == 1
         assert stats["entries_processed"] == 0
         _, after = self._stored_docs(store)
         assert after > before
         assert not store.is_summary_stale("us-v-x", "1:25-cr-00001-X", "mad")
-        # Checked just now (real clock), so a run at the same instant isn't due.
+        # Checked at RUN_AT, so a run at the same instant isn't due.
         stats = syncer.reconcile_placeholders(
             case,
             filed_after="2026-10-01",
