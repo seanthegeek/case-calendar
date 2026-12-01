@@ -73,6 +73,13 @@ order, a not-yet-uploaded or sealed PDF) — is left as plain, unlinked text. A
 summary can never link to a document that wasn't in the set the model
 summarized from.
 
+The model also sees a short list of the docket's recent activity: up to 15
+stored entries filed after the newest judgment or order it reads (after the
+newest primary document when there is no judgment), shown as their docket
+descriptions only, with no PDF text. It uses them to state when a filing was
+made ("filed their response on November 18, 2026") and to link that phrase to
+the filing. They are context, not material to summarize.
+
 Each document is linked once. A ruling that comes with a separate opinion —
 an appellate judgment that says "for the reasons in the accompanying
 opinion", say — links the ruling itself to the judgment or order, and the

@@ -12,6 +12,19 @@ adheres to [Semantic Versioning][semver].
 
 ### Fixed
 
+- **A summary now says when a filing was made, and links it.** The D.C.
+  Circuit summary for 26-1049 ended "respondents filed their response by
+  November 18, 2026" with no link, although the response was filed on
+  November 18. The summary model read only primary and disposition
+  documents, so it knew the response only as a met deadline with a due date.
+  It is now also shown the docket's recent activity: up to 15 stored entries
+  filed after the newest judgment or order it reads, as docket descriptions
+  only. It states the real filing date ("on November 18, 2026") and links
+  the filing, and those dates pass the date-grounding check. When a recent
+  entry's PDF becomes available later and the entry is re-read, the summary
+  is refreshed so the link appears; the placeholder reconcile does not
+  re-check these entries for a later PDF purchase. A number-less copy of a
+  numbered entry counts as one filing. No schema change.
 - **A met deadline or held hearing no longer flips back when its entry is
   read again.** When sync re-read the entry that created a deadline (its text
   changed because a PDF became available, or a clerk edited it), the same

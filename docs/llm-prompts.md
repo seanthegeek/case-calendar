@@ -1286,9 +1286,17 @@ satisfies it, not whether the party filed:
 - ``status=met`` — the filing landed. Either say so ("the proposed
   order on relief was filed") or omit the deadline entirely; do NOT
   restate the directive as though it were still due. Never put "filed"
-  and "due" in the same clause — it reads as both done and still owed:
+  and "due" in the same clause — it reads as both done and still owed.
+  When the filing that met it is listed under RECENT DOCKET ACTIVITY, say
+  it was filed "on" that entry's date and link the filing phrase to its
+  token; otherwise keep "by <due date>". RECENT DOCKET ACTIVITY is
+  context only: do not summarize every entry, do not present a party's
+  filing as a finding, and keep the priorities above for what to mention.
   - BAD:  "both sides filed supplemental briefs due June 4, 2026"
+  - GOOD: "both sides [filed supplemental briefs](doc:D5) on June 3, 2026"
+    (the entry [D5] is dated June 3 under RECENT DOCKET ACTIVITY)
   - GOOD: "both sides filed supplemental briefs by June 4, 2026"
+    (the filing is not listed, so only the due date is known)
 - ``status=passed`` or ``status=pending`` with an elapsed
   ``due_at_utc`` — the date came and went and no filing that satisfies
   it is visible in what you were given. Same honest framing as the

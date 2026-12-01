@@ -104,6 +104,14 @@ def fingerprint_entry(entry: dict[str, Any]) -> str:
         parts.append(str(bool(rd.get("is_available"))))
         parts.append(str(bool(rd.get("is_sealed"))))
         parts.append("1" if (rd.get("plain_text") or "").strip() else "0")
+        # A document flagged available whose file path hasn't arrived yet
+        # gets a marker, so the hash changes when the path (and with it the
+        # document's link) arrives and the entry is re-processed. Documents
+        # that already have a link add nothing, so their hashes match the
+        # ones stored before this marker existed and nothing is re-processed
+        # just because of the change.
+        if rd.get("is_available") and not pdf.recap_document_url(rd):
+            parts.append("no-link")
     return hashlib.sha1("|".join(parts).encode()).hexdigest()
 
 
@@ -2061,6 +2069,22 @@ class CaseSyncer:
         # body text.
         summary_relevant = summary_mod.is_summary_relevant(entry)
         store_full = processed or summary_relevant
+        # A stored entry whose PDF was not reachable until now: the summary's
+        # recent-activity list shows it unlinked, so the summary needs a
+        # refresh when the link appears. Read before mark_entry overwrites
+        # the stored documents. Only entries stored with a body can appear
+        # there (fingerprint-only stubs never do), and brand-new entries
+        # are not flagged, so a routine filing does not regenerate summaries.
+        stored_docs = self.store.get_entry_documents([eid]).get(eid)
+        document_became_available = (
+            stored_docs is not None
+            and summary_mod._entry_document_url({"recap_documents": stored_docs})
+            is None
+            and summary_mod._entry_document_url(
+                {"recap_documents": compact_recap_documents(entry)}
+            )
+            is not None
+        )
         self.store.mark_entry(
             docket_id,
             eid,
@@ -2106,7 +2130,7 @@ class CaseSyncer:
         # grouping design decision in AGENTS.md), and we want the next
         # refresh to regenerate the single pooled summary, not three
         # near-duplicates.
-        if summary_relevant:
+        if summary_relevant or document_became_available:
             meta = self.store.get_docket_meta(docket_id) or {}
             docket_number = meta.get("docket_number")
             court_id = meta.get("court_id")

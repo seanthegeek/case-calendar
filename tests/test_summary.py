@@ -6099,3 +6099,404 @@ class TestRestitutionAdvisoryWiring:
         monkeypatch.setattr(summary.llm, "generate_docket_summary", fake)
         summarize_docket(cl=cl, store=store, case=case, docket_id=1)
         assert calls and calls[0]["restitution_unreadable"] is True
+
+
+# ---------------------------------------------------------------------------
+# Recent docket activity (descriptions only) handed to the summary model
+# ---------------------------------------------------------------------------
+
+_RESPONSE_DESCRIPTION = (
+    "RESPONSE [2204024] to petition for rehearing en banc ... filed by "
+    "Peter B. Hegseth and United States Department of War ..."
+)
+
+
+def _store_entry(
+    store,
+    docket_id,
+    entry_id,
+    *,
+    number,
+    date,
+    description,
+    docs=None,
+):
+    store.mark_entry(
+        docket_id,
+        entry_id,
+        f"{date}T12:00:00+00:00",
+        f"fp-{docket_id}-{entry_id}",
+        date_filed=date,
+        entry_number=number,
+        description=description,
+        recap_documents=docs or [],
+    )
+
+
+def _doc(doc_id, *, local=None):
+    return {
+        "id": doc_id,
+        "document_number": "1",
+        "attachment_number": None,
+        "is_available": True,
+        "is_sealed": False,
+        "plain_text": "",
+        "filepath_local": local,
+    }
+
+
+def _recent(store, ids=(1,), **kw):
+    """Run find_recent_activity as summarize_docket would for a stored docket."""
+    primary, dispositions = [], []
+    for e in store.get_entries_with_body(ids[0]):
+        if is_primary_document(e):
+            primary.append(e)
+        elif summary._is_disposition_document(e):
+            dispositions.append(e)
+    as_docs = lambda es: [  # noqa: E731
+        {"entry_id": e["id"], "date_filed": e["date_filed"]} for e in es
+    ]
+    return summary.find_recent_activity(
+        store,
+        list(ids),
+        primary=primary,
+        dispositions=dispositions,
+        primary_documents=kw.get("primary_documents", as_docs(primary)),
+        disposition_documents=kw.get("disposition_documents", as_docs(dispositions)),
+    )
+
+
+class TestRecentActivity:
+    def _seed(self, store):
+        _seed_docket_meta(store, 1)
+        _store_entry(
+            store, 1, 10, number=1, date="2026-03-01", description="PETITION for review"
+        )
+        _store_entry(
+            store, 1, 11, number=5, date="2026-06-01", description="JUDGMENT entered"
+        )
+
+    def test_only_entries_after_newest_disposition(self, store):
+        self._seed(store)
+        _store_entry(store, 1, 12, number=3, date="2026-05-01", description="Before")
+        _store_entry(store, 1, 13, number=6, date="2026-06-01", description="Same day")
+        _store_entry(store, 1, 14, number=7, date="2026-06-02", description="After")
+        out = _recent(store)
+        assert [e["entry_number"] for e in out] == [7]
+        assert out[0]["description"] == "After"
+        assert out[0]["date_filed"] == "2026-06-02"
+
+    def test_falls_back_to_newest_primary_without_disposition(self, store):
+        _seed_docket_meta(store, 1)
+        _store_entry(
+            store, 1, 10, number=1, date="2026-03-01", description="PETITION for review"
+        )
+        _store_entry(store, 1, 12, number=2, date="2026-02-01", description="Earlier")
+        _store_entry(store, 1, 13, number=4, date="2026-04-01", description="Later")
+        assert [e["entry_number"] for e in _recent(store)] == [4]
+
+    def test_no_primary_or_disposition_means_no_activity(self, store):
+        _seed_docket_meta(store, 1)
+        _store_entry(store, 1, 12, number=2, date="2026-02-01", description="Notice")
+        assert _recent(store, primary_documents=[], disposition_documents=[]) == []
+
+    def test_primary_and_disposition_entries_excluded(self, store):
+        self._seed(store)
+        # A later primary-shaped entry and a later disposition-shaped entry
+        # are in the primary / disposition sets already, so they are not repeated.
+        _store_entry(
+            store,
+            1,
+            15,
+            number=8,
+            date="2026-07-01",
+            description="SUPERSEDING PETITION",
+        )
+        _store_entry(
+            store, 1, 16, number=9, date="2026-07-02", description="OPINION filed"
+        )
+        _store_entry(store, 1, 17, number=10, date="2026-07-03", description="Letter")
+        out = _recent(
+            store,
+            disposition_documents=[{"entry_id": 11, "date_filed": "2026-06-01"}],
+        )
+        assert [e["entry_number"] for e in out] == [10]
+
+    def test_empty_description_skipped_and_text_truncated(self, store):
+        self._seed(store)
+        _store_entry(store, 1, 12, number=6, date="2026-07-01", description="  ")
+        _store_entry(
+            store, 1, 13, number=7, date="2026-07-02", description="word " * 200
+        )
+        out = _recent(store)
+        assert [e["entry_number"] for e in out] == [7]
+        assert len(out[0]["description"]) == summary.RECENT_ACTIVITY_DESCRIPTION_CHARS
+
+    def test_cap_keeps_newest_oldest_first(self, store):
+        self._seed(store)
+        for i in range(20):
+            _store_entry(
+                store,
+                1,
+                100 + i,
+                number=20 + i,
+                date=f"2026-07-{i + 1:02d}",
+                description=f"Filing {i}",
+            )
+        out = _recent(store)
+        assert len(out) == summary.RECENT_ACTIVITY_MAX_ENTRIES == 15
+        assert [e["description"] for e in out] == [f"Filing {i}" for i in range(5, 20)]
+
+    def test_sibling_copies_deduped_and_url_from_either(self, store):
+        self._seed(store)
+        _seed_docket_meta(store, 2)
+        _store_entry(
+            store, 2, 11, number=5, date="2026-06-01", description="JUDGMENT entered"
+        )
+        _store_entry(
+            store,
+            1,
+            30,
+            number=7,
+            date="2026-07-01",
+            description="Brief",
+            docs=[_doc(1)],
+        )
+        _store_entry(
+            store,
+            2,
+            31,
+            number=7,
+            date="2026-07-01",
+            description="Brief",
+            docs=[_doc(2, local="x/brief.pdf")],
+        )
+        out = _recent(store, ids=(1, 2))
+        assert [e["entry_number"] for e in out] == [7]
+        assert out[0]["entry_id"] == 30  # freshest-first: the first docket wins
+        # The first copy has no PDF; the URL comes from the sibling's copy.
+        assert out[0]["url"] == "https://storage.courtlistener.com/x/brief.pdf"
+
+    def test_numberless_copy_of_a_numbered_entry_is_one_filing(self, store):
+        # CourtListener can hold one filing twice on a docket: the numbered
+        # entry and a number-less copy with the same day and description.
+        # They must take one slot, keep the numbered entry's metadata, and
+        # keep whichever copy's PDF link exists.
+        self._seed(store)
+        _store_entry(
+            store,
+            1,
+            40,
+            number=None,
+            date="2026-07-02",
+            description="RESPONSE to petition for rehearing filed by Respondents",
+            docs=[_doc(1, local="x/response.pdf")],
+        )
+        _store_entry(
+            store,
+            1,
+            41,
+            number=9,
+            date="2026-07-02",
+            description="RESPONSE to petition for rehearing filed by Respondents",
+            docs=[_doc(2)],
+        )
+        _store_entry(
+            store,
+            1,
+            42,
+            number=10,
+            date="2026-07-03",
+            description="NOTICE of appearance",
+        )
+        out = _recent(store)
+        assert [(e["entry_number"], e["entry_id"]) for e in out] == [(9, 41), (10, 42)]
+        assert out[0]["url"] == "https://storage.courtlistener.com/x/response.pdf"
+
+    def test_text_bearing_numberless_copy_keeps_the_entry_number(self, store):
+        # _drop_unnumbered_duplicates prefers a number-less copy that carries
+        # document text; this descriptions-only list must still show the
+        # numbered entry's number and id.
+        self._seed(store)
+        text_doc = dict(_doc(1), plain_text="Response text", filepath_local=None)
+        _store_entry(
+            store,
+            1,
+            40,
+            number=None,
+            date="2026-07-02",
+            description="RESPONSE to petition for rehearing filed by Respondents",
+            docs=[text_doc],
+        )
+        _store_entry(
+            store,
+            1,
+            41,
+            number=9,
+            date="2026-07-02",
+            description="RESPONSE to petition for rehearing filed by Respondents",
+            docs=[_doc(2, local="x/response.pdf")],
+        )
+        out = _recent(store)
+        assert [(e["entry_number"], e["entry_id"]) for e in out] == [(9, 41)]
+        assert out[0]["url"] == "https://storage.courtlistener.com/x/response.pdf"
+
+    def test_entry_without_url_has_none_url(self, store):
+        self._seed(store)
+        _store_entry(
+            store, 1, 12, number=7, date="2026-07-01", description="Paperless order"
+        )
+        assert _recent(store)[0]["url"] is None
+
+
+class TestRecentActivityRefs:
+    def test_tokens_follow_existing_documents_and_unreachable_maps_to_none(self):
+        primary = [{"url": "https://ia/p.pdf"}]
+        recent = [{"url": "https://cl/r.pdf", "description": "Brief"}, {"url": None}]
+        link_map = _assign_document_refs(primary, [], [], recent)
+        assert primary[0]["ref"] == "D1"
+        assert [r["ref"] for r in recent] == ["D2", "D3"]
+        assert link_map == {
+            "D1": "https://ia/p.pdf",
+            "D2": "https://cl/r.pdf",
+            "D3": None,
+        }
+
+    def test_numbering_unchanged_when_no_recent_entries(self):
+        primary = [{"url": "a"}]
+        disp = [{"url": "b"}]
+        extras = [{"source_url": "c"}]
+        assert _assign_document_refs(primary, disp, extras, []) == {
+            "D1": "a",
+            "D2": "b",
+            "D3": "c",
+        }
+
+
+class TestRecentActivityPrompt:
+    def _msg(self, recent):
+        return summary.llm._build_summary_user_message(
+            case_name="X",
+            aggregation_note=None,
+            docket={"docket_number": "26-1049", "court_id": "cadc"},
+            primary_documents=[],
+            disposition_documents=[],
+            hearings=[],
+            deadlines=[],
+            primary_char_budget=100,
+            disposition_char_budget=100,
+            recent_activity=recent,
+            today="2026-11-30",
+        )
+
+    def test_section_rendered_one_line_per_entry(self):
+        msg = self._msg(
+            [
+                {
+                    "ref": "D4",
+                    "date_filed": "2026-11-18",
+                    "entry_number": 31,
+                    "description": "RESPONSE filed",
+                },
+                {"ref": "D5", "date_filed": "2026-11-20", "description": "Order"},
+            ]
+        )
+        assert "RECENT DOCKET ACTIVITY (descriptions only; for dates and links):" in msg
+        assert "  [D4] 2026-11-18 #31 RESPONSE filed\n" in msg
+        assert "  [D5] 2026-11-20 Order\n" in msg
+        assert msg.index("RECENT DOCKET ACTIVITY") < msg.index("Now write")
+
+    def test_section_absent_without_entries(self):
+        assert "RECENT DOCKET ACTIVITY" not in self._msg(None)
+        assert "RECENT DOCKET ACTIVITY" not in self._msg([])
+
+    def test_system_prompt_teaches_filed_on_date(self):
+        import re
+
+        p = re.sub(r"\s+", " ", summary.llm.SUMMARY_SYSTEM_PROMPT)
+        assert "RECENT DOCKET ACTIVITY" in p
+        assert "[filed supplemental briefs](doc:D5) on June 3, 2026" in p
+
+    def test_grounding_dates_include_recent_activity(self):
+        assert "2026-11-18" in summary._grounding_dates(
+            {"recent_activity": [{"date_filed": "2026-11-18"}]}
+        )
+
+
+class TestRecentActivityEndToEnd:
+    """D.C. Circuit 26-1049: the respondents' response (entry 486117661) was
+    filed on 2026-11-18, but the summary said "by November 18, 2026" with no
+    link because the response was neither a primary nor a disposition document."""
+
+    def _setup(self, store, patch_pdf):
+        _seed_docket_meta(store, 72380208, court_id="cadc", docket_number="26-1049")
+        patch_pdf["texts"] = {500: "PETITION body", 600: "JUDGMENT body"}
+        _store_entry(
+            store,
+            72380208,
+            1,
+            number=1,
+            date="2026-03-01",
+            description="PETITION for review filed by Anthropic PBC",
+            docs=[{**_doc(500), "plain_text": "PETITION body"}],
+        )
+        _store_entry(
+            store,
+            72380208,
+            2,
+            number=40,
+            date="2026-09-25",
+            description="JUDGMENT filed",
+            docs=[{**_doc(600), "plain_text": "JUDGMENT body"}],
+        )
+        _store_entry(
+            store,
+            72380208,
+            486117661,
+            number=60,
+            date="2026-11-18",
+            description=_RESPONSE_DESCRIPTION,
+            docs=[_doc(700, local="recap/gov.uscourts.cadc.26-1049.60.0.pdf")],
+        )
+        store.upsert_deadline(
+            {
+                "case_id": "anthropic-v-dow",
+                "deadline_key": "response-en-banc",
+                "title": "Response to petition for rehearing en banc",
+                "due_at_utc": "2026-11-18T21:00:00+00:00",
+                "timezone": "America/New_York",
+                "status": "met",
+                "docket_id": 72380208,
+            }
+        )
+        return _Case(
+            case_id="anthropic-v-dow",
+            name="Anthropic v. DOW",
+            dockets=[72380208],
+            calendar="tech",
+        )
+
+    def test_recent_entry_reaches_llm_and_link_resolves(
+        self, store, patch_pdf, monkeypatch
+    ):
+        case = self._setup(store, patch_pdf)
+        calls = _queue_llm(
+            monkeypatch,
+            "Respondents [filed their response](doc:D3) on November 18, 2026.",
+        )
+        row = summarize_docket(
+            cl=_FakeCourtListener({}), store=store, case=case, docket_id=72380208
+        )
+        assert row is not None
+        recent = calls[0]["recent_activity"]
+        assert [(e["entry_number"], e["date_filed"], e["ref"]) for e in recent] == [
+            (60, "2026-11-18", "D3")
+        ]
+        assert recent[0]["description"].startswith("RESPONSE [2204024]")
+        # The truthfulness guard accepted the date, so no retry happened.
+        assert len(calls) == 1
+        assert row["summary"] == (
+            "Respondents [filed their response]"
+            "(https://storage.courtlistener.com/recap/gov.uscourts.cadc.26-1049.60.0.pdf)"
+            " on November 18, 2026."
+        )
