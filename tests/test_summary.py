@@ -6277,6 +6277,42 @@ class TestRecentActivity:
         # The first copy has no PDF; the URL comes from the sibling's copy.
         assert out[0]["url"] == "https://storage.courtlistener.com/x/brief.pdf"
 
+    def test_numberless_copy_of_a_numbered_entry_is_one_filing(self, store):
+        # CourtListener can hold one filing twice on a docket: the numbered
+        # entry and a number-less copy with the same day and description.
+        # They must take one slot, keep the numbered entry's metadata, and
+        # keep whichever copy's PDF link exists.
+        self._seed(store)
+        _store_entry(
+            store,
+            1,
+            40,
+            number=None,
+            date="2026-07-02",
+            description="RESPONSE to petition for rehearing filed by Respondents",
+            docs=[_doc(1, local="x/response.pdf")],
+        )
+        _store_entry(
+            store,
+            1,
+            41,
+            number=9,
+            date="2026-07-02",
+            description="RESPONSE to petition for rehearing filed by Respondents",
+            docs=[_doc(2)],
+        )
+        _store_entry(
+            store,
+            1,
+            42,
+            number=10,
+            date="2026-07-03",
+            description="NOTICE of appearance",
+        )
+        out = _recent(store)
+        assert [(e["entry_number"], e["entry_id"]) for e in out] == [(9, 41), (10, 42)]
+        assert out[0]["url"] == "https://storage.courtlistener.com/x/response.pdf"
+
     def test_entry_without_url_has_none_url(self, store):
         self._seed(store)
         _store_entry(

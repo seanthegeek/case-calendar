@@ -21,8 +21,10 @@ adheres to [Semantic Versioning][semver].
   filed after the newest judgment or order it reads, as docket descriptions
   only. It states the real filing date ("on November 18, 2026") and links
   the filing, and those dates pass the date-grounding check. When a recent
-  entry's PDF becomes available later, the summary is refreshed so the link
-  appears. No schema change.
+  entry's PDF becomes available later and the entry is re-read, the summary
+  is refreshed so the link appears; the placeholder reconcile does not
+  re-check these entries for a later PDF purchase. A number-less copy of a
+  numbered entry counts as one filing. No schema change.
 - **A met deadline or held hearing no longer flips back when its entry is
   read again.** When sync re-read the entry that created a deadline (its text
   changed because a PDF became available, or a clerk edited it), the same

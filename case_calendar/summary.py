@@ -1367,32 +1367,53 @@ def find_recent_activity(
         d.get("entry_id") for d in primary_documents + disposition_documents
     }
     excluded_keys = {_logical_entry_dedup_key(e) for e in primary + dispositions}
-    by_key: dict[tuple, dict[str, Any]] = {}
+    # Every stored copy of each filing, grouped by logical entry. Sibling
+    # docket ids share a key; a numbered entry and its number-less copy do
+    # not, and are matched up by _drop_unnumbered_duplicates below.
+    copies: dict[tuple, list[dict[str, Any]]] = {}
     for did in group_docket_ids:
         for entry in store.get_entries_with_body(did):
             date = entry.get("date_filed") or ""
-            description = " ".join((entry.get("description") or "").split())
             if (
                 date <= cutoff
-                or not description
+                or not (entry.get("description") or "").strip()
                 or entry.get("id") in excluded_ids
                 or _logical_entry_dedup_key(entry) in excluded_keys
             ):
                 continue
-            kept = by_key.setdefault(
-                _logical_entry_dedup_key(entry),
-                {
-                    "entry_id": entry.get("id"),
-                    "entry_number": entry.get("entry_number"),
-                    "description": description[:RECENT_ACTIVITY_DESCRIPTION_CHARS],
-                    "date_filed": date,
-                    "url": _entry_document_url(entry),
-                },
-            )
-            # The first copy keeps its metadata, but a copy with no PDF
-            # yet must not hide a later sibling copy that has one.
-            if kept["url"] is None:
-                kept["url"] = _entry_document_url(entry)
+            copies.setdefault(_logical_entry_dedup_key(entry), []).append(entry)
+    # Fold a number-less copy into its numbered twin (same day, same
+    # description) so one filing doesn't take two of the capped slots.
+    representative = {key: group[0] for key, group in copies.items()}
+    _drop_unnumbered_duplicates(representative)
+    numbered = {
+        (e.get("date_filed") or "", _normalized_entry_description(e)): key
+        for key, e in representative.items()
+        if key[0] == "num"
+    }
+    for key in [k for k in copies if k not in representative]:
+        group = copies.pop(key)
+        match = (
+            group[0].get("date_filed") or "",
+            _normalized_entry_description(group[0]),
+        )
+        copies[numbered[match]].extend(group)
+    by_key: dict[tuple, dict[str, Any]] = {}
+    for key, entry in representative.items():
+        description = " ".join((entry.get("description") or "").split())
+        # The representative copy supplies the metadata, but a copy with no
+        # PDF yet must not hide another copy of the same filing that has one.
+        url = next(
+            (u for u in (_entry_document_url(c) for c in [entry, *copies[key]]) if u),
+            None,
+        )
+        by_key[key] = {
+            "entry_id": entry.get("id"),
+            "entry_number": entry.get("entry_number"),
+            "description": description[:RECENT_ACTIVITY_DESCRIPTION_CHARS],
+            "date_filed": entry.get("date_filed") or "",
+            "url": url,
+        }
     newest = sorted(
         by_key.values(),
         key=lambda e: (e["date_filed"], e["entry_number"] or 0),
