@@ -7244,6 +7244,60 @@ class TestDocumentLinkBecomesAvailable:
         )
         assert store.is_summary_stale("us-v-x", "1:25-cr-00001-X", "mad")
 
+    def test_path_arriving_on_an_already_available_document_marks_stale(
+        self, store, case, monkeypatch
+    ):
+        # The document is flagged available from the start, but its file path
+        # (and so its link) arrives later with nothing else changed. The
+        # fingerprint must change so the entry is re-processed at all.
+        make_llm_stub(monkeypatch, by_entry={})
+        store.upsert_docket_meta(
+            100,
+            {
+                "court_id": "mad",
+                "docket_number": "1:25-cr-00001-X",
+                "case_name": "United States v. X",
+                "absolute_url": "/docket/100/x/",
+                "date_last_filing": "2026-05-01",
+            },
+        )
+        first = self._entry(filepath=None)
+        first["recap_documents"][0]["is_available"] = True
+        self._process(store, case, first)
+        store.upsert_case_summary(
+            "us-v-x", "1:25-cr-00001-X", "mad", summary="old", model="m"
+        )
+        later = self._entry(
+            filepath="recap/x.55.0.pdf", date_modified="2026-09-26T07:00:00-07:00"
+        )
+        assert later["recap_documents"][0]["is_available"] is True
+        self._process(store, case, later)
+        assert store.is_summary_stale("us-v-x", "1:25-cr-00001-X", "mad")
+
+    def test_fingerprint_unchanged_for_documents_that_have_a_link(self):
+        # The no-link marker is added only while a link is missing, so an
+        # entry whose documents have links hashes exactly as before it existed.
+        import hashlib
+
+        from case_calendar.sync import fingerprint_entry
+
+        entry = self._entry(filepath="recap/x.55.0.pdf")
+        rd = entry["recap_documents"][0]
+        old_parts = [
+            entry.get("description") or "",
+            entry.get("short_description") or "",
+            entry.get("date_filed") or "",
+            rd.get("description") or "",
+            "True",
+            "False",
+            "0",
+        ]
+        old = hashlib.sha1("|".join(old_parts).encode()).hexdigest()
+        assert fingerprint_entry(entry) == old
+        no_link = self._entry(filepath=None)
+        no_link["recap_documents"][0]["is_available"] = True
+        assert fingerprint_entry(no_link) != old
+
     def test_changed_entry_without_new_url_leaves_summary_fresh(
         self, store, case, monkeypatch
     ):

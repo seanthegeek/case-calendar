@@ -1399,12 +1399,16 @@ def find_recent_activity(
         )
         copies[numbered[match]].extend(group)
     by_key: dict[tuple, dict[str, Any]] = {}
-    for key, entry in representative.items():
+    for key in representative:
+        # Metadata comes from the key's own first copy (for a numbered key,
+        # the numbered entry): _drop_unnumbered_duplicates may swap in a
+        # number-less copy that has document text, but this list shows only
+        # descriptions, so the entry number matters more than the text. A
+        # copy with no PDF yet must not hide another copy that has one.
+        entry = copies[key][0]
         description = " ".join((entry.get("description") or "").split())
-        # The representative copy supplies the metadata, but a copy with no
-        # PDF yet must not hide another copy of the same filing that has one.
         url = next(
-            (u for u in (_entry_document_url(c) for c in [entry, *copies[key]]) if u),
+            (u for u in (_entry_document_url(c) for c in copies[key]) if u),
             None,
         )
         by_key[key] = {

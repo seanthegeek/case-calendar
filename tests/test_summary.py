@@ -6313,6 +6313,34 @@ class TestRecentActivity:
         assert [(e["entry_number"], e["entry_id"]) for e in out] == [(9, 41), (10, 42)]
         assert out[0]["url"] == "https://storage.courtlistener.com/x/response.pdf"
 
+    def test_text_bearing_numberless_copy_keeps_the_entry_number(self, store):
+        # _drop_unnumbered_duplicates prefers a number-less copy that carries
+        # document text; this descriptions-only list must still show the
+        # numbered entry's number and id.
+        self._seed(store)
+        text_doc = dict(_doc(1), plain_text="Response text", filepath_local=None)
+        _store_entry(
+            store,
+            1,
+            40,
+            number=None,
+            date="2026-07-02",
+            description="RESPONSE to petition for rehearing filed by Respondents",
+            docs=[text_doc],
+        )
+        _store_entry(
+            store,
+            1,
+            41,
+            number=9,
+            date="2026-07-02",
+            description="RESPONSE to petition for rehearing filed by Respondents",
+            docs=[_doc(2, local="x/response.pdf")],
+        )
+        out = _recent(store)
+        assert [(e["entry_number"], e["entry_id"]) for e in out] == [(9, 41)]
+        assert out[0]["url"] == "https://storage.courtlistener.com/x/response.pdf"
+
     def test_entry_without_url_has_none_url(self, store):
         self._seed(store)
         _store_entry(

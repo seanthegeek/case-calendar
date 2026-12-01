@@ -104,6 +104,14 @@ def fingerprint_entry(entry: dict[str, Any]) -> str:
         parts.append(str(bool(rd.get("is_available"))))
         parts.append(str(bool(rd.get("is_sealed"))))
         parts.append("1" if (rd.get("plain_text") or "").strip() else "0")
+        # A document flagged available whose file path hasn't arrived yet
+        # gets a marker, so the hash changes when the path (and with it the
+        # document's link) arrives and the entry is re-processed. Documents
+        # that already have a link add nothing, so their hashes match the
+        # ones stored before this marker existed and nothing is re-processed
+        # just because of the change.
+        if rd.get("is_available") and not pdf.recap_document_url(rd):
+            parts.append("no-link")
     return hashlib.sha1("|".join(parts).encode()).hexdigest()
 
 
