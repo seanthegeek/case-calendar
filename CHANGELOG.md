@@ -20,8 +20,9 @@ adheres to [Semantic Versioning][semver].
   It is now also shown the docket's recent activity: up to 15 stored entries
   filed after the newest judgment or order it reads, as docket descriptions
   only. It states the real filing date ("on November 18, 2026") and links
-  the filing, and those dates pass the date-grounding check. No schema
-  change.
+  the filing, and those dates pass the date-grounding check. When a recent
+  entry's PDF becomes available later, the summary is refreshed so the link
+  appears. No schema change.
 - **A one-word link after "and" now takes the words that follow it.** The
   link-widening backstop never pulls a conjunction into a link, so a
   summary that read "convicted at trial and [sentenced] to 200 months" (the

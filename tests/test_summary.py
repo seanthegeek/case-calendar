@@ -6274,6 +6274,8 @@ class TestRecentActivity:
         out = _recent(store, ids=(1, 2))
         assert [e["entry_number"] for e in out] == [7]
         assert out[0]["entry_id"] == 30  # freshest-first: the first docket wins
+        # The first copy has no PDF; the URL comes from the sibling's copy.
+        assert out[0]["url"] == "https://storage.courtlistener.com/x/brief.pdf"
 
     def test_entry_without_url_has_none_url(self, store):
         self._seed(store)

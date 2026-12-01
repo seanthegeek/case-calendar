@@ -1379,7 +1379,7 @@ def find_recent_activity(
                 or _logical_entry_dedup_key(entry) in excluded_keys
             ):
                 continue
-            by_key.setdefault(
+            kept = by_key.setdefault(
                 _logical_entry_dedup_key(entry),
                 {
                     "entry_id": entry.get("id"),
@@ -1389,6 +1389,10 @@ def find_recent_activity(
                     "url": _entry_document_url(entry),
                 },
             )
+            # The first copy keeps its metadata, but a copy with no PDF
+            # yet must not hide a later sibling copy that has one.
+            if kept["url"] is None:
+                kept["url"] = _entry_document_url(entry)
     newest = sorted(
         by_key.values(),
         key=lambda e: (e["date_filed"], e["entry_number"] or 0),

@@ -6601,6 +6601,75 @@ class TestIsRecheckDue:
         assert is_recheck_due("2026-10-01", "2026-10-05T00:00:00", self._NOW) is False
 
 
+class TestDocumentLinkBecomesAvailable:
+    """A stored entry whose PDF appears later refreshes the summary, so the
+    recent-activity link shows up; an unchanged re-run does not."""
+
+    def _entry(self, *, filepath, date_modified="2026-09-25T07:54:56-07:00"):
+        e = _entry(55, "NOTICE of Hearing: status conference set for 12/1/2026")
+        e["date_modified"] = date_modified
+        e["recap_documents"] = [
+            {
+                "id": 9055,
+                "document_number": "55",
+                "attachment_number": None,
+                "description": None,
+                "is_available": filepath is not None,
+                "is_sealed": False,
+                "filepath_ia": None,
+                "filepath_local": filepath,
+                "plain_text": "",
+            }
+        ]
+        return e
+
+    def _process(self, store, case, entry):
+        CaseSyncer(FakeCourtListener(dockets={100: _docket()}), store).process_entry(
+            case, 100, entry
+        )
+
+    def _seed(self, store, case, monkeypatch):
+        make_llm_stub(monkeypatch, by_entry={})
+        store.upsert_docket_meta(
+            100,
+            {
+                "court_id": "mad",
+                "docket_number": "1:25-cr-00001-X",
+                "case_name": "United States v. X",
+                "absolute_url": "/docket/100/x/",
+                "date_last_filing": "2026-05-01",
+            },
+        )
+        self._process(store, case, self._entry(filepath=None))
+        store.upsert_case_summary(
+            "us-v-x", "1:25-cr-00001-X", "mad", summary="old", model="m"
+        )
+        assert not store.is_summary_stale("us-v-x", "1:25-cr-00001-X", "mad")
+
+    def test_pdf_becoming_available_marks_summary_stale(self, store, case, monkeypatch):
+        self._seed(store, case, monkeypatch)
+        self._process(
+            store,
+            case,
+            self._entry(
+                filepath="recap/x.55.0.pdf", date_modified="2026-09-26T07:00:00-07:00"
+            ),
+        )
+        assert store.is_summary_stale("us-v-x", "1:25-cr-00001-X", "mad")
+
+    def test_changed_entry_without_new_url_leaves_summary_fresh(
+        self, store, case, monkeypatch
+    ):
+        self._seed(store, case, monkeypatch)
+        # Fingerprint changes (new date_modified) but there is still no PDF.
+        self._process(
+            store,
+            case,
+            self._entry(filepath=None, date_modified="2026-09-26T07:00:00-07:00"),
+        )
+        assert not store.is_summary_stale("us-v-x", "1:25-cr-00001-X", "mad")
+
+
 class TestReconcilePendingDocuments:
     """``reconcile_placeholders`` with ``document_filed_after`` re-checks
     summary documents whose PDF wasn't on RECAP when stored, so a later
