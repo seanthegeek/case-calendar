@@ -603,6 +603,77 @@ def _deadline_local_to_utc(
     return _local_to_utc(date_str, time_str or DEADLINE_DEFAULT_LOCAL_TIME, tz)
 
 
+def _local_day(due_at_utc: Optional[str], tz: str) -> Optional[str]:
+    """The court-local calendar day (``YYYY-MM-DD``) of a stored UTC due
+    timestamp, or None for a date-less (conditional) deadline. An
+    unrecognized timezone name falls back to the UTC day."""
+    if not due_at_utc:
+        return None
+    dt = datetime.fromisoformat(due_at_utc)
+    try:
+        dt = dt.astimezone(ZoneInfo(tz))
+    except (ZoneInfoNotFoundError, ValueError):
+        pass  # fall back to the UTC date when the tz is unrecognized
+    return dt.date().isoformat()
+
+
+def _status_after_readd(
+    existing: dict[str, Any],
+    new_due_at_utc: Optional[str],
+) -> str:
+    """Status a deadline row takes when an ADD / RESCHEDULE action lands on
+    an existing row.
+
+    An action that restates the same due date must not undo what the docket
+    already settled: a met row stays met when the court-local due day is
+    unchanged (or both dates are absent), and a passed row stays passed when
+    the due time is exactly the same. Everything else, including a cancelled
+    row, goes back to ``pending``. Days are compared in the row's stored
+    timezone, the same one the new date is converted with.
+    """
+    status = existing.get("status") or "pending"
+    old_due = existing.get("due_at_utc")
+    if status == "passed":
+        return "passed" if new_due_at_utc == old_due else "pending"
+    if status != "met":
+        return "pending"
+    if new_due_at_utc == old_due:
+        return "met"
+    tz = existing.get("timezone") or "UTC"
+    if _local_day(old_due, tz) == _local_day(new_due_at_utc, tz):
+        return "met"
+    return "pending"
+
+
+def _hearing_status_after_update(
+    existing: dict[str, Any],
+    new_starts_utc: Optional[str],
+    atype: str,
+) -> str:
+    """Status a hearing row takes when an ADD / RESCHEDULE / UPDATE_DETAILS
+    action lands on an existing row.
+
+    A held hearing stays held when the action does not move it to a different
+    court-local day (days are compared in the row's stored timezone, the same
+    one the new start is converted with); an action with no date leaves the
+    start unchanged, so an UPDATE_DETAILS normally keeps it held. A cancelled hearing stays cancelled for
+    UPDATE_DETAILS and is revived to ``scheduled`` by an ADD or RESCHEDULE.
+    Anything else is ``scheduled``.
+    """
+    status = existing.get("status") or "scheduled"
+    if status == "cancelled":
+        return "cancelled" if atype == "UPDATE_DETAILS" else "scheduled"
+    if status != "held":
+        return "scheduled"
+    old_start = existing.get("starts_at_utc")
+    if new_starts_utc == old_start:
+        return "held"
+    tz = existing.get("timezone") or "UTC"
+    if _local_day(old_start, tz) == _local_day(new_starts_utc, tz):
+        return "held"
+    return "scheduled"
+
+
 def _append_audit_line(
     existing_audit: Optional[str],
     source: str,
@@ -3805,6 +3876,20 @@ class CaseSyncer:
             existing.get("significance") if existing else None
         )
 
+        # A re-read of the entry that set a hearing, a restating order, or a
+        # details-only update must not flip a held hearing back to scheduled.
+        status = "scheduled"
+        if existing is not None:
+            status = _hearing_status_after_update(existing, starts_utc, atype)
+            if status != "scheduled":
+                log.info(
+                    "keeping hearing status %r on %s: case=%s key=%r entry=%s",
+                    status,
+                    atype,
+                    case.case_id,
+                    key,
+                    eid,
+                )
         merged: dict[str, Any] = {
             "case_id": case.case_id,
             "hearing_key": key,
@@ -3825,7 +3910,7 @@ class CaseSyncer:
             or (existing.get("notes") if existing else None),
             "dial_in": action.get("dial_in")
             or (existing.get("dial_in") if existing else None),
-            "status": "scheduled",
+            "status": status,
             "significance": significance,
             "gcal_event_id": existing.get("gcal_event_id") if existing else None,
             "docket_id": sticky_docket_id,
@@ -3998,6 +4083,19 @@ class CaseSyncer:
         significance = action.get("significance") or (
             existing.get("significance") if existing else None
         )
+        # A re-read of the entry that created a row, or a restating order
+        # from a new entry, must not flip a settled row back to pending.
+        status = "pending"
+        if existing is not None:
+            status = _status_after_readd(existing, due_at_utc)
+            if status != "pending":
+                log.info(
+                    "keeping deadline status %r on re-add: case=%s key=%r entry=%s",
+                    status,
+                    case.case_id,
+                    key,
+                    eid,
+                )
         merged: dict[str, Any] = {
             "case_id": case.case_id,
             "deadline_key": key,
@@ -4007,7 +4105,7 @@ class CaseSyncer:
             "timezone": sticky_tz,
             "notes": action.get("notes")
             or (existing.get("notes") if existing else None),
-            "status": "pending",
+            "status": status,
             "significance": significance,
             "deadline_type": action.get("deadline_type")
             or (existing.get("deadline_type") if existing else None),
