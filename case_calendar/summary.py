@@ -912,18 +912,15 @@ def find_primary_documents(
 def _logical_entry_dedup_key(entry: dict[str, Any]) -> tuple:
     """Stable key for the same PACER entry across CourtListener docket siblings.
 
-    CourtListener assigns its own ``id`` per docket_id, so the same logical
-    PACER entry on two CourtListener dockets has different ``id`` values. Within a
-    ``(docket_number, court_id)`` group the PACER ``entry_number`` is the
-    same, so it's the natural dedup key. For paperless minute orders that
-    have no entry_number, falls back to ``(date_filed, description prefix)``
-    — two CourtListener dockets in the same group should agree on those fields for
-    the same paperless event.
+    Copies of a filing on sibling CourtListener dockets have different ids.
+    Match them by filing day and entry number because the same docket can
+    reuse a number on a later day. For entries without a number, match the
+    filing day and the beginning of the description instead.
     """
     enum = entry.get("entry_number")
-    if enum is not None:
-        return ("num", int(enum))
     date = entry.get("date_filed") or ""
+    if enum is not None:
+        return ("num", int(enum), date)
     desc = (entry.get("description") or "").strip()[:200]
     return ("desc", date, desc)
 
@@ -941,7 +938,7 @@ def find_primary_documents_for_group(
     each CourtListener row carries a partial slice of the PACER entries. This helper
     calls :func:`find_primary_documents` per CourtListener docket_id and unions the
     results, deduping with :func:`_logical_entry_dedup_key` so the same
-    PACER entry (different CourtListener ``id``, same PACER ``entry_number``) is only
+    PACER entry (same filing day and entry number across CourtListener ids) is only
     returned once.
 
     ``group_docket_ids`` should be ordered freshest-first (which
@@ -1018,9 +1015,9 @@ def _drop_unnumbered_duplicates(by_key: dict[tuple, dict[str, Any]]) -> None:
 
     CourtListener can hold one filing as two entries on the same docket: the
     numbered PACER entry, and a copy with no ``entry_number`` whose document
-    has no number or file. :func:`_logical_entry_dedup_key` keys the first by
-    number and the second by description, so both survive — and the summary
-    LLM is handed the filing twice, once without a URL. On D.C. Cir. 26-1049
+    has no number or file. On the same filing day, the first is keyed by
+    number and the second by description. Without this check the summary
+    model gets both copies, one without a URL. On D.C. Cir. 26-1049
     the opinion arrived as entry 1208891909 (the PDF) and as a number-less
     copy (sealed placeholder document, no PDF) listed ahead of it; the
     summary described the opinion but left it unlinked.
