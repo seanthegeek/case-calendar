@@ -1533,6 +1533,32 @@ class TestFindPrimaryDocumentsForGroup:
         assert len(primary) == 1
         assert primary[0]["id"] == 10
 
+    def test_same_entry_number_on_different_days_keeps_both_filings(self):
+        complaint = {
+            "id": 10,
+            "entry_number": 1,
+            "date_filed": "2026-03-20",
+            "description": "COMPLAINT",
+            "recap_documents": [{"id": 500}],
+        }
+        information = {
+            "id": 11,
+            "entry_number": 1,
+            "date_filed": "2026-05-21",
+            "description": "INFORMATION",
+            "recap_documents": [{"id": 501}],
+        }
+        cl = _FakeCourtListener(
+            {
+                (1, "date_filed"): [complaint, information],
+                (1, "-date_filed"): [],
+                (2, "date_filed"): [dict(complaint, id=999)],
+                (2, "-date_filed"): [],
+            }
+        )
+        primary, _ = find_primary_documents_for_group(cl, [1, 2])
+        assert [entry["id"] for entry in primary] == [10, 11]
+
     def test_paperless_dedup_uses_description_and_date(self):
         # Paperless entries have null entry_number. Dedup falls back to
         # (date_filed, description prefix) — same logical event on two CourtListener
@@ -6175,6 +6201,12 @@ class TestRecentActivity:
         _store_entry(
             store, 1, 11, number=5, date="2026-06-01", description="JUDGMENT entered"
         )
+
+    def test_activity_keeps_reused_entry_numbers_on_different_days(self, store):
+        self._seed(store)
+        _store_entry(store, 1, 12, number=1, date="2026-06-02", description="Letter")
+        _store_entry(store, 1, 13, number=1, date="2026-06-03", description="Notice")
+        assert [entry["entry_id"] for entry in _recent(store)] == [12, 13]
 
     def test_only_entries_after_newest_disposition(self, store):
         self._seed(store)
